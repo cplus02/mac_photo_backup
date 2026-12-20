@@ -5,6 +5,10 @@
   "description": "Mac 照片增量備份工具（Electron）",
   "main": "electron/main.js",
   "license": "MIT",
+  "author": "cplus02",
+  "repository": { "type": "git", "url": "git+https://github.com/cplus02/mac_photo_backup.git" },
+  "homepage": "https://github.com/cplus02/mac_photo_backup",
+  "bugs": { "url": "https://github.com/cplus02/mac_photo_backup/issues" },
   "scripts": {
     "start": "electron .",
     "test": "node --test 'test/*.test.js'",
