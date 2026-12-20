@@ -62,6 +62,8 @@
       "src/**/*",
       "core/**/*",
       "package.json",
+      "LICENSE",
+      "THIRD-PARTY-NOTICES.md",
       "!test/**",
       "!test/**/*",
       "!mockup/**",

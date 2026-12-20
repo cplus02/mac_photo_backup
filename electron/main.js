@@ -157,6 +157,14 @@ function buildAppMenu() {
   return Menu.buildFromTemplate(template);
 }
 
+app.setAboutPanelOptions({
+  applicationName: "照片備份",
+  applicationVersion: app.getVersion(),
+  copyright: "Copyright © 2026 cplus02 · MIT License",
+  credits: "照片備份 — MIT License\n第三方元件：Electron (MIT)、sharp/libvips (Apache-2.0 / LGPL-2.1)、Font Awesome Free (OFL / CC BY 4.0)",
+  website: "https://github.com/cplus02/mac_photo_backup",
+});
+
 app.whenReady().then(async () => {
   await initDb();
   await cleanupStaging(); // 上次中斷留下的匯出暫存（圖庫已下載原圖，可直接清）
