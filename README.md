@@ -98,7 +98,7 @@ electron/  主程序與 preload（contextIsolation + IPC 白名單）
 src/       renderer（原生 JS，無框架）
 test/      node:test 單元／整合測試
 scripts/   Playwright Electron 端對端與截圖腳本
-docs/      規格（SPEC.md）與打包說明（PACKAGING.md）
+docs/      打包說明（PACKAGING.md）與 README 用的截圖
 ```
 
 ## 開發

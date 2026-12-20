@@ -10,3 +10,6 @@ poc/download_test/
 poc/output/
 __pycache__/
 *.pyc
+# 設計文件與原型：只留在本機
+docs/SPEC.md
+mockup/
