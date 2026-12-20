@@ -28,8 +28,8 @@ function check(name, cond, detail) {
   // 完全重複：與 a.jpg 位元組相同的副本，用來測 SHA-256 重複偵測與 dedupe
   await fsp.copyFile(path.join(src, 'DCIM', 'a.jpg'), path.join(src, 'dupe.jpg'));
   // 真實檔案：HEIC（測大圖預覽後援）與影片（測首格／播放；用 ffmpeg 產生，沒有就跳過影片檢查）
-  const pocDir = path.join(__dirname, '..', 'poc', 'download_test');
-  await fsp.copyFile(path.join(pocDir, 'IMG_0004.HEIC'), path.join(src, 'IMG_0004.HEIC'));
+  const fixtureDir = path.join(__dirname, '..', 'test', 'fixtures');
+  await fsp.copyFile(path.join(fixtureDir, 'sample.heic'), path.join(src, 'IMG_0004.HEIC'));
   let hasVideo = true;
   try {
     execFileSync('ffmpeg', [

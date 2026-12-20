@@ -102,6 +102,15 @@ async function makeArt(seed, w = 900, h = 675) {
 
   await app.close();
   await fsp.rm(base, { recursive: true, force: true });
+
+  // 縮成 1440 寬 JPEG，控制 repo 大小
+  for (const name of await fsp.readdir(OUT)) {
+    if (!name.endsWith('.png')) continue;
+    const src = path.join(OUT, name);
+    const out = path.join(OUT, name.replace(/\.png$/, '.jpg'));
+    await sharp(src).resize({ width: 1440 }).jpeg({ quality: 88, mozjpeg: true }).toFile(out);
+    await fsp.rm(src);
+  }
   const files = (await fsp.readdir(OUT)).map((f) => f + ' ' + Math.round(fs.statSync(path.join(OUT, f)).size / 1024) + 'KB');
   console.log('files: ' + files.join(', '));
 })().catch((e) => { console.error('FAIL', e && e.message); process.exit(1); });

@@ -5,3 +5,8 @@ dist/
 # 產生物／工具狀態，不進版控
 graphify-out/
 .pi/
+# POC 階段的本機樣本與報告（含個人照片，只留在本機）
+poc/download_test/
+poc/output/
+__pycache__/
+*.pyc
