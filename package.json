@@ -24,6 +24,7 @@
   },
   "build": {
     "appId": "com.local.photo-backup",
+    "artifactName": "PhotoBackup-${version}-${arch}.${ext}",
     "productName": "照片備份",
     "copyright": "Copyright © 2026 · MIT License",
     "directories": {
