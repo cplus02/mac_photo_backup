@@ -1,0 +1,79 @@
+{
+  "name": "photo-backup",
+  "productName": "照片備份",
+  "version": "0.1.0",
+  "description": "Mac 照片增量備份工具（Electron）",
+  "main": "electron/main.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test 'test/*.test.js'",
+    "smoke": "node scripts/smoke.js",
+    "test:only": "node --test",
+    "dist": "electron-builder --mac --publish never",
+    "dist:dir": "electron-builder --mac dir --publish never"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "playwright": "^1.66.1"
+  },
+  "build": {
+    "appId": "com.local.photo-backup",
+    "productName": "照片備份",
+    "copyright": "Copyright © 2026 · MIT License",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/@img/**",
+      "node_modules/sharp/**"
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.photography",
+      "identity": null,
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "以 AppleScript 驅動 Photos 匯出原圖，用以下載 iCloud 尚未存到本機的缺圖。",
+        "NSPhotoLibraryUsageDescription": "讀取 Photos 圖庫與原圖，用於增量備份到外接磁碟。"
+      }
+    },
+    "dmg": {
+      "contents": [
+        { "x": 130, "y": 220 },
+        { "x": 410, "y": 220, "type": "link", "path": "/Applications" }
+      ]
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "core/**/*",
+      "package.json",
+      "!test/**",
+      "!test/**/*",
+      "!mockup/**",
+      "!mockup/**/*",
+      "!poc/**",
+      "!poc/**/*",
+      "!scripts/**",
+      "!scripts/**/*",
+      "!docs/**",
+      "!docs/**/*",
+      "!graphify-out/**",
+      "!graphify-out/**/*",
+      "!build/**"
+    ]
+  },
+  "dependencies": {
+    "sharp": "^0.35.6"
+  }
+}

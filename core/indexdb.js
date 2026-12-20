@@ -1,0 +1,760 @@
+'use strict';
+// SQLite index（SPEC §5）。使用 Node 內建 node:sqlite，免原生編譯。
+
+const path = require('node:path');
+const fsp = require('node:fs/promises');
+
+const SCHEMA_VERSION = 4;
+
+/** 舊資料庫（v1 → v2）新增的欄位；每個都獨立 try 以便重複執行。 */
+const MIGRATION_2_TO_3 = ["ALTER TABLE sources ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0"];
+
+const MIGRATION_3_TO_4 = ["ALTER TABLE sources ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0"];
+
+const MIGRATION_1_TO_2 = [
+  'ALTER TABLE assets ADD COLUMN linked_to INTEGER',
+  "ALTER TABLE assets ADD COLUMN dup_marked INTEGER NOT NULL DEFAULT 0",
+  'ALTER TABLE assets ADD COLUMN missing_at TEXT',
+  'ALTER TABLE assets ADD COLUMN phash2 TEXT',
+  'CREATE INDEX IF NOT EXISTS idx_assets_dest ON assets(dest_path)',
+];
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  path TEXT NOT NULL UNIQUE,
+  label TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  temporary INTEGER NOT NULL DEFAULT 0,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  last_scanned_at TEXT
+);
+CREATE TABLE IF NOT EXISTS assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_id INTEGER NOT NULL,
+  source_path TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  size INTEGER,
+  mtime INTEGER,
+  sha256 TEXT,
+  phash TEXT,
+  width INTEGER,
+  height INTEGER,
+  captured_at TEXT,
+  date_source TEXT,
+  camera_make TEXT,
+  camera_model TEXT,
+  kind TEXT,
+  dest_path TEXT,
+  dest_volume_uuid TEXT,
+  backup_status TEXT NOT NULL DEFAULT 'pending',
+  favorite INTEGER NOT NULL DEFAULT 0,
+  linked_to INTEGER,
+  dup_marked INTEGER NOT NULL DEFAULT 0,
+  missing_at TEXT,
+  phash2 TEXT,
+  updated_at TEXT,
+  UNIQUE(source_id, source_path)
+);
+
+CREATE TABLE IF NOT EXISTS duplicates (
+  group_id INTEGER NOT NULL,
+  asset_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  distance INTEGER,
+  decision TEXT
+);
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_id INTEGER,
+  started_at TEXT,
+  finished_at TEXT,
+  total INTEGER DEFAULT 0,
+  copied INTEGER DEFAULT 0,
+  skipped INTEGER DEFAULT 0,
+  failed INTEGER DEFAULT 0,
+  note TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+`;
+
+const nowIso = () => new Date().toISOString();
+
+// 索引要在「欄位補齊」之後才建，否則舊資料庫還沒有 linked_to 就會失敗
+const SCHEMA_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_assets_captured ON assets(captured_at);
+CREATE INDEX IF NOT EXISTS idx_assets_sha ON assets(sha256);
+CREATE INDEX IF NOT EXISTS idx_assets_camera ON assets(camera_model);
+CREATE INDEX IF NOT EXISTS idx_assets_status ON assets(backup_status);
+CREATE INDEX IF NOT EXISTS idx_assets_dest ON assets(dest_path);
+CREATE INDEX IF NOT EXISTS idx_assets_linked ON assets(linked_to);
+`;
+
+function tableExists(db, name) {
+  try {
+    return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name));
+  } catch {
+    return false;
+  }
+}
+
+function schemaVersion(db) {
+  try {
+    const row = db.prepare('PRAGMA user_version').get();
+    return row ? Number(row.user_version) || 0 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 建立／升級資料庫結構。舊版（沒有 user_version）視為 v1 並逐版遷移，
+ * 之後新增欄位只要往 MIGRATIONS 加一步即可，不會要求使用者重建資料庫。
+ */
+function migrate(db) {
+  const existing = tableExists(db, 'assets');
+  db.exec(SCHEMA);
+  if (!existing) {
+    db.exec(SCHEMA_INDEXES);
+    db.exec('PRAGMA user_version = ' + SCHEMA_VERSION);
+    return { from: 0, to: SCHEMA_VERSION, migrated: false };
+  }
+  const from = schemaVersion(db) || 1;
+  let version = from;
+  if (version < 2) {
+    for (const sql of MIGRATION_1_TO_2) {
+      try {
+        db.exec(sql);
+      } catch {
+        /* 欄位已存在等情況忽略 */
+      }
+    }
+    version = 2;
+  }
+  db.exec(SCHEMA_INDEXES);
+  if (version < 3) {
+    for (const sql of MIGRATION_2_TO_3) {
+      try {
+        db.exec(sql);
+      } catch {
+        /* 欄位已存在 */
+      }
+    }
+    version = 3;
+  }
+  if (version < 4) {
+    for (const sql of MIGRATION_3_TO_4) {
+      try {
+        db.exec(sql);
+      } catch {
+        /* 欄位已存在 */
+      }
+    }
+    version = 4;
+  }
+  db.exec(SCHEMA_INDEXES);
+  if (version !== schemaVersion(db)) db.exec('PRAGMA user_version = ' + version);
+  return { from: from, to: version, migrated: version > from };
+}
+
+function openIndex(dbPath) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  const migration = migrate(db);
+  const index = new Index(db);
+  index.migration = migration;
+  index.version = migration.to;
+  return index;
+}
+
+class Index {
+  constructor(db) {
+    this.db = db;
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  // ---- sources ----
+  upsertSource({ kind, path: sourcePath, label = null, temporary = false }) {
+    const stmt = this.db.prepare(
+      `INSERT INTO sources (kind, path, label, temporary) VALUES (?, ?, ?, ?)
+       ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, label = excluded.label,
+         temporary = excluded.temporary
+       RETURNING *`,
+    );
+    return stmt.get(kind, sourcePath, label, temporary ? 1 : 0);
+  }
+
+  /**
+   * 重置資料庫內容（不刪檔案）。
+   * keepSources=false 時連來源一起清；keepSettings=false 時設定也清。
+   */
+  resetData({ keepSources = true, keepSettings = true } = {}) {
+    const before = { assets: this.stats().total, sources: this.listSources().length, runs: this.listRuns(9999).length };
+    this.db.exec('DELETE FROM duplicates');
+    this.db.exec('DELETE FROM assets');
+    this.db.exec('DELETE FROM runs');
+    if (!keepSources) this.db.exec('DELETE FROM sources');
+    if (!keepSettings) this.db.exec('DELETE FROM settings');
+    this.db.exec('VACUUM');
+    return before;
+  }
+
+  /** 臨時來源：路徑不存在且超過指定時間就自動移除（連同其索引資料）。 */
+  pruneTemporarySources({ olderThanMs = 7 * 24 * 60 * 60 * 1000, pathExists = () => true } = {}) {
+    // 只處理「使用者加入的臨時來源」；單次備份的隱藏來源與內部識別路徑一律不動
+    const rows = this.db.prepare('SELECT * FROM sources WHERE temporary = 1 AND hidden = 0').all();
+    const removed = [];
+    for (const row of rows) {
+      if (!row.path || row.path.startsWith('__')) continue;
+      if (pathExists(row.path)) continue;
+      const touched = row.last_scanned_at ? new Date(row.last_scanned_at).getTime() : 0;
+      if (touched && Date.now() - touched < olderThanMs) continue;
+      removed.push({ id: row.id, path: row.path });
+    }
+    for (const row of removed) this.removeSource(row.id);
+    return removed;
+  }
+
+  listSources() {
+    // hidden 是「單次備份」用的內部來源，不列在來源清單
+    return this.db.prepare('SELECT * FROM sources WHERE hidden = 0 ORDER BY id').all();
+  }
+
+  /** 單次備份用的內部來源（不出現在來源清單）。 */
+  getOrCreateHiddenSource({ kind = 'folder', label = '單次備份' } = {}) {
+    const existing = this.db.prepare('SELECT * FROM sources WHERE hidden = 1 LIMIT 1').get();
+    if (existing) {
+      // 舊資料可能把隱藏來源標成 temporary → 會被自動清理誤刪，這裡修正
+      if (existing.temporary) this.db.prepare('UPDATE sources SET temporary = 0 WHERE id = ?').run(existing.id);
+      return existing;
+    }
+    return this.db
+      .prepare('INSERT INTO sources (kind, path, label, temporary, hidden) VALUES (?, ?, ?, 0, 1) RETURNING *')
+      .get(kind, '__oneshot__', label);
+  }
+
+  getSource(id) {
+    return this.db.prepare('SELECT * FROM sources WHERE id = ?').get(id) || null;
+  }
+
+  setSourceEnabled(id, enabled) {
+    this.db.prepare('UPDATE sources SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id);
+  }
+
+  touchSourceScan(id) {
+    this.db.prepare('UPDATE sources SET last_scanned_at = ? WHERE id = ?').run(nowIso(), id);
+  }
+
+  removeSource(id) {
+    this.db.prepare('DELETE FROM assets WHERE source_id = ?').run(id);
+    this.db.prepare('DELETE FROM sources WHERE id = ?').run(id);
+  }
+
+  // ---- assets ----
+  upsertAsset(asset) {
+    const stmt = this.db.prepare(
+      `INSERT INTO assets (source_id, source_path, filename, size, mtime, sha256, phash, width, height,
+         captured_at, date_source, camera_make, camera_model, kind, dest_path, dest_volume_uuid,
+         backup_status, favorite, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(source_id, source_path) DO UPDATE SET
+         filename = excluded.filename,
+         size = excluded.size,
+         mtime = excluded.mtime,
+         sha256 = COALESCE(excluded.sha256, assets.sha256),
+         phash = COALESCE(excluded.phash, assets.phash),
+         width = excluded.width,
+         height = excluded.height,
+         captured_at = excluded.captured_at,
+         date_source = excluded.date_source,
+         camera_make = excluded.camera_make,
+         camera_model = excluded.camera_model,
+         kind = excluded.kind,
+         dest_path = COALESCE(excluded.dest_path, assets.dest_path),
+         dest_volume_uuid = COALESCE(excluded.dest_volume_uuid, assets.dest_volume_uuid),
+         backup_status = excluded.backup_status,
+         favorite = excluded.favorite,
+         updated_at = excluded.updated_at
+       RETURNING *`,
+    );
+    return stmt.get(
+      asset.source_id,
+      asset.source_path,
+      asset.filename,
+      asset.size ?? null,
+      asset.mtime ?? null,
+      asset.sha256 ?? null,
+      asset.phash ?? null,
+      asset.width ?? null,
+      asset.height ?? null,
+      asset.captured_at ?? null,
+      asset.date_source ?? null,
+      asset.camera_make ?? null,
+      asset.camera_model ?? null,
+      asset.kind ?? null,
+      asset.dest_path ?? null,
+      asset.dest_volume_uuid ?? null,
+      asset.backup_status ?? 'pending',
+      asset.favorite ? 1 : 0,
+      nowIso(),
+    );
+  }
+
+  /**
+   * 掃描時「登記」資產：已存在就只更新檔案資訊，不覆蓋 backup_status / dest_path。
+   * 用途：新加入來源後先把照片列進 index（狀態 pending），瀏覽頁才看得到。
+   */
+  registerAsset(asset) {
+    const stmt = this.db.prepare(
+      `INSERT INTO assets (source_id, source_path, filename, size, mtime, width, height,
+         captured_at, date_source, camera_make, camera_model, kind, linked_to, backup_status, favorite, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,'pending',0,?)
+       ON CONFLICT(source_id, source_path) DO UPDATE SET
+         filename = excluded.filename,
+         size = excluded.size,
+         mtime = excluded.mtime,
+         width = excluded.width,
+         height = excluded.height,
+         captured_at = excluded.captured_at,
+         date_source = excluded.date_source,
+         camera_make = excluded.camera_make,
+         camera_model = excluded.camera_model,
+         kind = excluded.kind,
+         updated_at = excluded.updated_at
+       RETURNING *`,
+    );
+    return stmt.get(
+      asset.source_id,
+      asset.source_path,
+      asset.filename,
+      asset.size ?? null,
+      asset.mtime ?? null,
+      asset.width ?? null,
+      asset.height ?? null,
+      asset.captured_at ?? null,
+      asset.date_source ?? null,
+      asset.camera_make ?? null,
+      asset.camera_model ?? null,
+      asset.kind ?? null,
+      nowIso(),
+    );
+  }
+
+  getAsset(id) {
+    return this.db.prepare('SELECT * FROM assets WHERE id = ?').get(id) || null;
+  }
+
+  findBySourcePath(sourceId, sourcePath) {
+    return (
+      this.db
+        .prepare('SELECT * FROM assets WHERE source_id = ? AND source_path = ?')
+        .get(sourceId, sourcePath) || null
+    );
+  }
+
+  /** 依「目標檔案路徑」找已備份記錄：換電腦／重建索引後讓備份能對上既有檔案。 */
+  findDoneByDestPath(destPath) {
+    return (
+      this.db
+        .prepare("SELECT * FROM assets WHERE dest_path = ? AND backup_status = 'done' ORDER BY id LIMIT 1")
+        .get(destPath) || null
+    );
+  }
+
+  /** 移機時改寫路徑前綴（來源資料夾與檔案型 source_path）；photos:// 不動。 */
+  relinkPaths({ from, to }) {
+    if (!from || !to || from === to) return 0;
+    let changed = 0;
+    for (const s of this.db.prepare('SELECT id, path FROM sources').all()) {
+      if (s.path && s.path.startsWith(from)) {
+        this.db.prepare('UPDATE sources SET path = ? WHERE id = ?').run(to + s.path.slice(from.length), s.id);
+        changed += 1;
+      }
+    }
+    const rows = this.db.prepare("SELECT id, source_path FROM assets WHERE source_path NOT LIKE 'photos://%'").all();
+    const upd = this.db.prepare('UPDATE assets SET source_path = ? WHERE id = ?');
+    for (const r of rows) {
+      if (!r.source_path || !r.source_path.startsWith(from)) continue;
+      upd.run(to + r.source_path.slice(from.length), r.id);
+      changed += 1;
+    }
+    return changed;
+  }
+
+  /** 匯出前把 WAL 併回主檔，避免複製到半套資料。 */
+  checkpoint() {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      /* ignore */
+    }
+  }
+
+  findDoneBySha(sha256) {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM assets WHERE sha256 = ? AND backup_status = 'done' AND dest_path IS NOT NULL ORDER BY id LIMIT 1",
+        )
+        .get(sha256) || null
+    );
+  }
+
+  setBackupStatus(id, status, extra = {}) {
+    this.db
+      .prepare(
+        'UPDATE assets SET backup_status = ?, dest_path = COALESCE(?, dest_path), dest_volume_uuid = COALESCE(?, dest_volume_uuid), updated_at = ? WHERE id = ?',
+      )
+      .run(status, extra.dest_path ?? null, extra.dest_volume_uuid ?? null, nowIso(), id);
+  }
+
+  setPhash(id, phash) {
+    this.db.prepare('UPDATE assets SET phash = ?, updated_at = ? WHERE id = ?').run(phash, nowIso(), id);
+  }
+
+  setPhash2(id, phash2) {
+    this.db.prepare('UPDATE assets SET phash2 = ?, updated_at = ? WHERE id = ?').run(phash2, nowIso(), id);
+  }
+
+  setSha256(id, sha256) {
+    this.db.prepare('UPDATE assets SET sha256 = ?, updated_at = ? WHERE id = ?').run(sha256, nowIso(), id);
+  }
+
+  /** 重算後整批換掉重複組（group_id 由 1 起算）。 */
+  replaceDuplicateGroups(groups) {
+    this.db.exec('DELETE FROM duplicates');
+    const stmt = this.db.prepare(
+      'INSERT INTO duplicates (group_id, asset_id, kind, distance, decision) VALUES (?,?,?,?,NULL)',
+    );
+    groups.forEach((group, i) => {
+      for (const id of group.ids) stmt.run(i + 1, id, group.kind, group.distance ?? null);
+    });
+    return groups.length;
+  }
+
+  listDuplicateGroups() {
+    const rows = this.db
+      .prepare(
+        `SELECT d.group_id, d.kind AS dup_kind, d.distance AS dup_distance, a.*
+         FROM duplicates d JOIN assets a ON a.id = d.asset_id
+         ORDER BY d.group_id, a.id`,
+      )
+      .all();
+    const byGroup = new Map();
+    for (const row of rows) {
+      if (!byGroup.has(row.group_id)) byGroup.set(row.group_id, []);
+      byGroup.get(row.group_id).push(row);
+    }
+    return Array.from(byGroup.entries()).map(([groupId, rows]) => ({
+      groupId,
+      kind: rows[0].dup_kind,
+      distance: rows[0].dup_distance,
+      assets: rows.map((r) => {
+        const copy = { ...r };
+        delete copy.dup_kind;
+        delete copy.dup_distance;
+        return copy;
+      }),
+    }));
+  }
+
+  /** Live Photo：把 MOV 併到照片（linked_to = 照片 id）。 */
+  setLinkedTo(id, parentId) {
+    this.db.prepare('UPDATE assets SET linked_to = ? WHERE id = ?').run(parentId, id);
+  }
+
+  findByFilenameAndDate(sourceId, filename, capturedAt) {
+    return (
+      this.db
+        .prepare('SELECT * FROM assets WHERE source_id = ? AND filename = ? AND captured_at = ? LIMIT 1')
+        .get(sourceId, filename, capturedAt) || null
+    );
+  }
+
+  setDupMarked(id, marked) {
+    this.db.prepare('UPDATE assets SET dup_marked = ? WHERE id = ?').run(marked ? 1 : 0, id);
+  }
+
+  listByIds(ids) {
+    if (!ids || !ids.length) return [];
+    const marks = ids.map(() => '?').join(',');
+    return this.db.prepare(`SELECT * FROM assets WHERE id IN (${marks})`).all(...ids);
+  }
+
+  listDone() {
+    return this.db.prepare("SELECT * FROM assets WHERE backup_status = 'done' AND dest_path IS NOT NULL").all();
+  }
+
+  listFailed(sourceId) {
+    return sourceId
+      ? this.db.prepare("SELECT * FROM assets WHERE backup_status = 'failed' AND source_id = ?").all(sourceId)
+      : this.db.prepare("SELECT * FROM assets WHERE backup_status = 'failed'").all();
+  }
+
+  markMissing(id) {
+    this.db
+      .prepare("UPDATE assets SET backup_status = 'pending', dest_path = NULL, missing_at = ?, updated_at = ? WHERE id = ?")
+      .run(nowIso(), nowIso(), id);
+  }
+
+  retryFailed() {
+    const info = this.db.prepare("UPDATE assets SET backup_status = 'pending', updated_at = ? WHERE backup_status = 'failed'").run(nowIso());
+    return Number(info.changes || 0);
+  }
+
+  missingCount() {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM assets WHERE missing_at IS NOT NULL').get();
+    return row.n || 0;
+  }
+
+  /** 某個備份檔被刪掉時，所有指向它的資產都要回到待備份。 */
+  markPendingByDestPath(destPath) {
+    this.db
+      .prepare("UPDATE assets SET backup_status = 'pending', dest_path = NULL, updated_at = ? WHERE dest_path = ?")
+      .run(nowIso(), destPath);
+  }
+
+  /** 資產被刪除／改成待備份後，把它從重複組移除（重複頁才不會殘留）。 */
+  removeDuplicateAssets(ids) {
+    if (!ids || !ids.length) return 0;
+    const marks = ids.map(() => '?').join(',');
+    const info = this.db.prepare(`DELETE FROM duplicates WHERE asset_id IN (${marks})`).run(...ids);
+    // 只剩一張的組不再是「重複」，直接清掉
+    this.db.exec(
+      'DELETE FROM duplicates WHERE group_id IN (SELECT group_id FROM duplicates GROUP BY group_id HAVING COUNT(*) < 2)',
+    );
+    return Number(info.changes || 0);
+  }
+
+  setDuplicateDecision(assetId, decision) {
+    this.db.prepare('UPDATE duplicates SET decision = ? WHERE asset_id = ?').run(decision, assetId);
+  }
+
+  duplicateStats() {
+    const row = this.db
+      .prepare('SELECT COUNT(DISTINCT group_id) AS groups, COUNT(*) AS assets FROM duplicates')
+      .get();
+    return { groups: row.groups || 0, assets: row.assets || 0 };
+  }
+
+  /**
+   * 樹狀側欄用的聚合統計（年份／日期／機種）。
+   * 用 SQL 分組，不受清單筆數上限影響，3 萬多筆也正確。
+   */
+  treeCounts({ status = 'all', kind = 'all', search = '', from = '', to = '' } = {}) {
+    const where = ['linked_to IS NULL'];
+    const args = [];
+    if (status && status !== 'all') {
+      if (status === 'favorite') where.push('favorite = 1');
+      else if (status === 'duplicate') where.push('id IN (SELECT asset_id FROM duplicates)');
+      else if (status === 'dupMarked') where.push('dup_marked = 1');
+      else {
+        where.push('backup_status = ?');
+        args.push(status);
+      }
+    }
+    if (kind && kind !== 'all') {
+      where.push('kind = ?');
+      args.push(kind);
+    }
+    if (from) {
+      where.push('captured_at >= ?');
+      args.push(from);
+    }
+    if (to) {
+      where.push('captured_at <= ?');
+      args.push(to);
+    }
+    if (search) {
+      where.push('(filename LIKE ? OR source_path LIKE ? OR camera_model LIKE ?)');
+      const q = `%${search}%`;
+      args.push(q, q, q);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT COALESCE(substr(captured_at, 1, 4), 'UNKNOWN_YEAR') AS year,
+                COALESCE(captured_at, 'UNKNOWN_DATE') AS date,
+                COALESCE(camera_model, 'UNKNOWN_CAMERA') AS camera,
+                COUNT(*) AS n
+         FROM assets WHERE ${where.join(' AND ')}
+         GROUP BY year, date, camera
+         ORDER BY year DESC, date DESC, camera ASC`,
+      )
+      .all(...args);
+    const total = rows.reduce((sum, r) => sum + r.n, 0);
+    return { rows, total };
+  }
+
+  statsBySource() {
+    return this.db
+      .prepare(
+        `SELECT source_id,
+           COUNT(*) AS total,
+           SUM(CASE WHEN backup_status = 'done' THEN 1 ELSE 0 END) AS done,
+           SUM(CASE WHEN backup_status <> 'done' THEN 1 ELSE 0 END) AS pending
+         FROM assets WHERE linked_to IS NULL GROUP BY source_id`,
+      )
+      .all();
+  }
+
+  setFavorite(id, favorite) {
+    this.db.prepare('UPDATE assets SET favorite = ? WHERE id = ?').run(favorite ? 1 : 0, id);
+  }
+
+  listAssets({
+    status = 'all',
+    kind = 'all',
+    search = '',
+    year = '',
+    date = '',
+    camera = '',
+    from = '',
+    to = '',
+    sort = 'date_desc',
+    includeLinked = false,
+    limit = 500,
+    offset = 0,
+  } = {}) {
+    const where = [];
+    const args = [];
+    // Live Photo 的 MOV 併在照片裡，預設不單獨列出（只算一張）
+    if (!includeLinked) where.push('linked_to IS NULL');
+    if (status && status !== 'all') {
+      if (status === 'favorite') {
+        where.push('favorite = 1');
+      } else if (status === 'duplicate') {
+        where.push('id IN (SELECT asset_id FROM duplicates)');
+      } else if (status === 'dupMarked') {
+        where.push('dup_marked = 1');
+      } else {
+        where.push('backup_status = ?');
+        args.push(status);
+      }
+    }
+    if (kind && kind !== 'all') {
+      where.push('kind = ?');
+      args.push(kind);
+    }
+    if (year) {
+      where.push('substr(captured_at, 1, 4) = ?');
+      args.push(year);
+    }
+    if (date) {
+      where.push('captured_at = ?');
+      args.push(date);
+    }
+    if (camera) {
+      where.push('camera_model = ?');
+      args.push(camera);
+    }
+    if (from) {
+      where.push('captured_at >= ?');
+      args.push(from);
+    }
+    if (to) {
+      where.push('captured_at <= ?');
+      args.push(to);
+    }
+    if (search) {
+      where.push('(filename LIKE ? OR source_path LIKE ? OR camera_model LIKE ? OR captured_at LIKE ?)');
+      const q = `%${search}%`;
+      args.push(q, q, q, q);
+    }
+    const orders = {
+      date_desc: 'captured_at DESC, id DESC',
+      date_asc: 'captured_at ASC, id ASC',
+      name_asc: 'filename COLLATE NOCASE ASC',
+      name_desc: 'filename COLLATE NOCASE DESC',
+      size_desc: 'size DESC',
+      size_asc: 'size ASC',
+      camera_asc: 'camera_model COLLATE NOCASE ASC',
+      kind_asc: 'kind ASC, captured_at DESC',
+    };
+    const order = orders[sort] || orders.date_desc;
+    const sql = `SELECT * FROM assets ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order} LIMIT ? OFFSET ?`;
+    const rows = this.db.prepare(sql).all(...args, limit, offset);
+    const total = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM assets ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`)
+      .get(...args).n;
+    return { rows, total };
+  }
+
+  stats() {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+           SUM(CASE WHEN backup_status = 'done' THEN 1 ELSE 0 END) AS done,
+           SUM(CASE WHEN backup_status = 'pending' THEN 1 ELSE 0 END) AS pending,
+           SUM(CASE WHEN backup_status = 'failed' THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN backup_status = 'done' THEN size ELSE 0 END) AS doneBytes,
+           SUM(CASE WHEN backup_status <> 'done' THEN size ELSE 0 END) AS pendingBytes,
+           SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END) AS favorite,
+           SUM(CASE WHEN dup_marked = 1 THEN 1 ELSE 0 END) AS dupMarked
+         FROM assets WHERE linked_to IS NULL`,
+      )
+      .get();
+    const dupRow = this.db.prepare('SELECT COUNT(DISTINCT group_id) AS groups, COUNT(*) AS assets FROM duplicates').get();
+    return {
+      total: row.total || 0,
+      favorite: row.favorite || 0,
+      dupMarked: row.dupMarked || 0,
+      duplicateGroups: dupRow.groups || 0,
+      duplicateAssets: dupRow.assets || 0,
+      done: row.done || 0,
+      pending: row.pending || 0,
+      failed: row.failed || 0,
+      doneBytes: row.doneBytes || 0,
+      pendingBytes: row.pendingBytes || 0,
+    };
+  }
+
+  // ---- runs ----
+  startRun(sourceId, total) {
+    const info = this.db
+      .prepare('INSERT INTO runs (source_id, started_at, total) VALUES (?, ?, ?) RETURNING id')
+      .get(sourceId, nowIso(), total);
+    return info.id;
+  }
+
+  finishRun(id, { copied = 0, skipped = 0, failed = 0, note = null } = {}) {
+    this.db
+      .prepare('UPDATE runs SET finished_at = ?, copied = ?, skipped = ?, failed = ?, note = ? WHERE id = ?')
+      .run(nowIso(), copied, skipped, failed, note, id);
+  }
+
+  listRuns(limit = 50) {
+    return this.db.prepare('SELECT * FROM runs ORDER BY id DESC LIMIT ?').all(limit);
+  }
+
+  // ---- settings ----
+  getSetting(key, fallback = null) {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+    if (!row) return fallback;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      return row.value;
+    }
+  }
+
+  setSetting(key, value) {
+    this.db
+      .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, JSON.stringify(value));
+  }
+}
+
+async function openIndexIn(dir) {
+  await fsp.mkdir(dir, { recursive: true });
+  return openIndex(path.join(dir, 'index.db'));
+}
+
+module.exports = { openIndex, openIndexIn, Index, SCHEMA };

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+# 產生物／工具狀態，不進版控
+graphify-out/
+.pi/

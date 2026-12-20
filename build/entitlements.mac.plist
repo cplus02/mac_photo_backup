@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Electron 內建 V8 JIT -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <!-- electron-builder 產物含多份簽章不一致的 dylib/node 原生模組（sharp、node:sqlite） -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <!-- 用 osascript 驅動 Photos 匯出原圖（core/applescript.js） -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+</dict>
+</plist>
