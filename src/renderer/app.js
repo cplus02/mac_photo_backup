@@ -1436,6 +1436,9 @@ function handleBackupEvent(evt) {
     case 'download':
       log('下載完成：' + (evt.filename || evt.uuid));
       break;
+    case 'download_retry':
+      log('重試下載 ' + evt.attempt + '/' + evt.of + '：' + evt.uuid + '（' + downloadErrorText(evt.error) + '）');
+      break;
     case 'download_error':
       log('下載失敗：' + evt.uuid + '（' + downloadErrorText(evt.error) + '）');
       break;

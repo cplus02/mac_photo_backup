@@ -7,7 +7,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { makeTempDir, cleanup } = require('./helpers/tmpdir');
 const { DEFAULT_LIBRARY, findLibrary, listLibraryAssets } = require('../core/photos');
-const { exportOriginal, checkAutomation } = require('../core/applescript');
+const { exportOriginal, exportWithRetry, checkAutomation } = require('../core/applescript');
 
 const CORE_EPOCH_MS = Date.UTC(2001, 0, 1);
 /** ISO 時間 → Core Data 秒數（2001-01-01 起算）。 */
@@ -305,6 +305,68 @@ test('applescript：exportOriginal 未授權自動化 / 沒有匯出檔', async 
       size: null,
       error: 'exported-file-not-found',
     });
+  } finally {
+    await cleanup(root);
+  }
+});
+
+test('applescript：exportWithRetry 逾時會重試，第二次成功（並通知重試事件）', async () => {
+  const root = await makeTempDir('pb-osa-');
+  const destDir = path.join(root, 'retry');
+  const uuid = 'RETRY-1';
+  try {
+    let call = 0;
+    const { exec, calls } = fakeExec(async () => {
+      call += 1;
+      if (call === 1) {
+        throw Object.assign(new Error('osascript timeout'), { killed: true, code: 'TIMEOUT' });
+      }
+      await fsp.mkdir(destDir, { recursive: true });
+      await fsp.writeFile(path.join(destDir, 'IMG_0001.JPG'), Buffer.alloc(321, 3));
+      return { stdout: '', stderr: '' };
+    });
+
+    const retries = [];
+    const result = await exportWithRetry({
+      uuid,
+      destDir,
+      exec,
+      timeouts: [50, 100],
+      retryDelayMs: 0,
+      sleep: async () => {},
+      onRetry: (info) => retries.push({ attempt: info.attempt, of: info.of, error: info.error }),
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.attempts, 2);
+    assert.equal(fs.statSync(result.path).size, 321);
+    assert.deepEqual(retries, [{ attempt: 1, of: 2, error: 'timeout' }]);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].options.timeoutMs, 100, '重試用更長的逾時');
+  } finally {
+    await cleanup(root);
+  }
+});
+
+test('applescript：exportWithRetry 遇到不可重試的錯誤只跑一次', async () => {
+  const root = await makeTempDir('pb-osa-');
+  try {
+    const { exec, calls } = fakeExec(async () => {
+      throw Object.assign(new Error('execution error'), {
+        stderr: 'execution error: 未獲授權傳送 Apple event 給 Photos。 (-1743)',
+      });
+    });
+    const result = await exportWithRetry({
+      uuid: 'RETRY-2',
+      destDir: path.join(root, 'denied'),
+      exec,
+      timeouts: [50, 100, 200],
+      sleep: async () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'automation-denied');
+    assert.equal(result.attempts, 1);
+    assert.equal(calls.length, 1);
   } finally {
     await cleanup(root);
   }

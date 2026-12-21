@@ -383,9 +383,22 @@ ipcMain.handle('backup:start', async (_e, { sourceId, dryRun = false, template }
     const downloadErrors = new Map(); // 失敗原因統計，備份結束時彙總給使用者看
     const downloadFn = async (item) => {
       if (item.filePath) return item;
-      const res = await lazy('applescript').exportOriginal({
+      const itemDir = path.join(stagingDir(), item.uuid);
+      const res = await lazy('applescript').exportWithRetry({
         uuid: item.uuid,
-        destDir: path.join(stagingDir(), item.uuid),
+        destDir: itemDir,
+        onRetry: async (info) => {
+          send('backup:event', {
+            type: 'download_retry',
+            sourceId,
+            uuid: item.uuid,
+            attempt: info.attempt,
+            of: info.of,
+            error: info.error,
+          });
+          // 清掉上一次逾時留下的半成品，免得挑到不完整的檔案
+          await fsp.rm(itemDir, { recursive: true, force: true }).catch(() => {});
+        },
       });
       if (!res.ok || !res.path) {
         const reason = res.error || 'unknown';

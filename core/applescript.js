@@ -156,6 +156,45 @@ async function exportOriginal({ uuid, destDir, timeoutMs = DEFAULT_TIMEOUT_MS, e
   return { ok: true, path: finalPath, size: stat.size, error: null };
 }
 
+// 逾時逐次加長：iCloud 大檔第一次常常撞 60 秒上限，但 Photos 會繼續在背景下載，
+// 稍等再試通常就拿到了（實測同一張重試幾乎都是秒回）。
+const RETRY_TIMEOUTS_MS = [60000, 180000, 300000];
+const RETRYABLE_ERRORS = new Set(['timeout', 'exported-file-not-found']);
+
+/**
+ * 匯出原圖並在可重試的錯誤上退避重試（逾時／匯出後沒有檔案）。
+ * @param {{uuid:string, destDir:string, timeouts?:number[], retryDelayMs?:number,
+ *   exec?:Function, sleep?:Function, onRetry?:Function}} [options]
+ * @returns {Promise<{ok:boolean, path:string|null, size:number|null, error:string|null, attempts:number}>}
+ */
+async function exportWithRetry(options = {}) {
+  const {
+    uuid,
+    destDir,
+    timeouts = RETRY_TIMEOUTS_MS,
+    retryDelayMs = 5000,
+    exec,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    onRetry,
+  } = options;
+  const ladder = Array.isArray(timeouts) && timeouts.length ? timeouts : RETRY_TIMEOUTS_MS;
+  let result = null;
+  for (let i = 0; i < ladder.length; i += 1) {
+    result = await exportOriginal({ uuid, destDir, timeoutMs: ladder[i], exec });
+    if (result.ok) return { ...result, attempts: i + 1 };
+    if (!RETRYABLE_ERRORS.has(result.error)) return { ...result, attempts: i + 1 };
+    if (i === ladder.length - 1) break;
+    if (typeof onRetry === 'function') {
+      await onRetry({ attempt: i + 1, of: ladder.length, error: result.error, nextTimeoutMs: ladder[i + 1], retryDelayMs });
+    }
+    await sleep(retryDelayMs);
+  }
+  return {
+    ...(result || { ok: false, path: null, size: null, error: 'osascript-failed' }),
+    attempts: ladder.length,
+  };
+}
+
 /**
  * 驗證「自動化」授權是否已給（會啟動 Photos，僅做一次輕量查詢）。
  * @param {{timeoutMs?:number, exec?:Function}} [options]
@@ -171,4 +210,4 @@ async function checkAutomation({ timeoutMs = CHECK_TIMEOUT_MS, exec } = {}) {
   }
 }
 
-module.exports = { exportOriginal, checkAutomation };
+module.exports = { exportOriginal, exportWithRetry, checkAutomation };
