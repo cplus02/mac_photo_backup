@@ -49,6 +49,25 @@ test('index：來源與資產寫入、查詢、統計', async () => {
     assert.equal(db.listAssets({ year: '2023' }).total, 0);
     assert.equal(db.listAssets({ kind: 'video' }).total, 0);
 
+    // 樹狀側欄的 UNKNOWN_* 佔位值要對回 NULL，否則點進去會是空的
+    db.upsertAsset({
+      source_id: src.id,
+      source_path: '/tmp/photos/b.jpg',
+      filename: 'b.jpg',
+      size: 200,
+      captured_at: null,
+      camera_model: null,
+      kind: 'photo',
+      backup_status: 'pending',
+    });
+    const tree = db.treeCounts({});
+    assert.ok(tree.rows.some((r) => r.camera === 'UNKNOWN_CAMERA'), '樹上要有 UNKNOWN_CAMERA 節點');
+    assert.equal(db.listAssets({ camera: 'UNKNOWN_CAMERA' }).total, 1, '點 UNKNOWN_CAMERA 要看得到照片');
+    assert.equal(db.listAssets({ camera: 'UNKNOWN_CAMERA' }).rows[0].filename, 'b.jpg');
+    assert.equal(db.listAssets({ year: 'UNKNOWN_YEAR' }).total, 1);
+    assert.equal(db.listAssets({ date: 'UNKNOWN_DATE' }).total, 1);
+    assert.equal(db.listAssets({ camera: 'SONY A7' }).total, 1);
+
     db.setFavorite(asset.id, true);
     assert.equal(db.listAssets({}).rows[0].favorite, 1);
 

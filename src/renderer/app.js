@@ -2322,7 +2322,8 @@ async function verifyBackup() {
     const res = await window.api.verifyBackup();
     log(
       '驗證完成：檢查 ' + fmtNum(res.checked) + ' 筆，遺失／不一致 ' + fmtNum(res.missing) + ' 筆' +
-        (res.missing ? '（已改回待備份，重新備份即可補回）' : ''),
+        (res.missing ? '（已改回待備份，重新備份即可補回）' : '') +
+        (res.skipped ? '；另有 ' + fmtNum(res.skipped) + ' 筆不在此備份碟，未檢查' : ''),
       res.missing ? '' : 'ok',
     );
     await refreshAll();

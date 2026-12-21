@@ -651,17 +651,28 @@ class Index {
       where.push('kind = ?');
       args.push(kind);
     }
+    // 樹狀側欄的 UNKNOWN_* 是 SQL 的 COALESCE 佔位值（實際是 NULL），
+    // 這裡要翻成 IS NULL，否則點「UNKNOWN CAMERA」等節點會查到 0 筆。
     if (year) {
-      where.push('substr(captured_at, 1, 4) = ?');
-      args.push(year);
+      if (year === 'UNKNOWN_YEAR') where.push('captured_at IS NULL');
+      else {
+        where.push('substr(captured_at, 1, 4) = ?');
+        args.push(year);
+      }
     }
     if (date) {
-      where.push('captured_at = ?');
-      args.push(date);
+      if (date === 'UNKNOWN_DATE') where.push('captured_at IS NULL');
+      else {
+        where.push('captured_at = ?');
+        args.push(date);
+      }
     }
     if (camera) {
-      where.push('camera_model = ?');
-      args.push(camera);
+      if (camera === 'UNKNOWN_CAMERA') where.push('camera_model IS NULL');
+      else {
+        where.push('camera_model = ?');
+        args.push(camera);
+      }
     }
     if (from) {
       where.push('captured_at >= ?');

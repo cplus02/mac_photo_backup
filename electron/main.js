@@ -497,8 +497,12 @@ async function runVerify({ silent = false } = {}) {
   if (verifying) return { skipped: true };
   verifying = true;
   try {
+    const settings = getSettings();
+    // 只驗證「目前備份根目錄」底下的紀錄：外接碟沒接或換過碟時，
+    // 才不會把另一顆碟的紀錄全部誤判成遺失（那會把整庫打回待備份）。
     const res = await lazy('verify').verifyBackup({
       db,
+      root: settings.backupRoot || null,
       onEvent: (evt) => send('verify:event', evt),
     });
     patchSettings({ lastVerifyAt: Date.now() });
@@ -509,8 +513,21 @@ async function runVerify({ silent = false } = {}) {
   }
 }
 
-ipcMain.handle('backup:verify', () => {
+ipcMain.handle('backup:verify', async () => {
   if (activeJob) throw new Error('有工作進行中，請等它結束再驗證備份');
+  const settings = getSettings();
+  if (!settings.backupRoot) throw new Error('還沒有設定備份目標，無法驗證備份');
+  // 目標不在（外接碟沒接、UUID 不符）就別開始：否則每個 dest_path 都 stat 失敗，整庫會被判成遺失
+  const target = await volume.checkTarget(settings.backupRoot, settings.backupVolumeUUID);
+  if (!target.ok) {
+    const why =
+      target.reason === 'not_mounted'
+        ? '找不到備份碟'
+        : target.reason === 'uuid_mismatch'
+          ? '接到的不是原本那顆備份碟'
+          : '無法使用（' + target.reason + '）';
+    throw new Error('備份目標' + why + '：' + settings.backupRoot + ' — 請先接上備份碟再驗證');
+  }
   return runVerify({ silent: false });
 });
 

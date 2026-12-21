@@ -81,6 +81,39 @@ test('verifyBackup：目標檔案被手動刪除／大小不符會改回待備�
   }
 });
 
+test('verifyBackup：指定 root 時只驗該備份碟，其他碟的紀錄不算遺失', async () => {
+  const dir = await makeTempDir('pb-verify-root-');
+  const db = openIndex(path.join(dir, 'index.db'));
+  try {
+    const mounted = path.join(dir, 'BACKUP', 'photo_backup');
+    await fsp.mkdir(path.join(mounted, '2022'), { recursive: true });
+    const okFile = path.join(mounted, '2022', 'ok.jpg');
+    await fsp.writeFile(okFile, 'abc');
+    const otherDisk = path.join(dir, 'OTHER', 'photo_backup', '2022', 'x.jpg');
+
+    const src = db.upsertSource({ kind: 'folder', path: dir, label: 'T' });
+    db.upsertAsset({ source_id: src.id, source_path: okFile, filename: 'ok.jpg', size: 3, dest_path: okFile, backup_status: 'done' });
+    db.upsertAsset({ source_id: src.id, source_path: otherDisk, filename: 'x.jpg', size: 3, dest_path: otherDisk, backup_status: 'done' });
+
+    // 沒帶 root：兩筆都驗，另一顆碟的那筆會被判遺失（正是我們要防的情況）
+    const all = await verifyBackup({ db });
+    assert.equal(all.total, 2);
+    assert.equal(all.missing, 1);
+    assert.equal(all.skipped, 0);
+
+    // 帶 root：只驗目前這顆碟，另一顆碟的那筆直接略過、狀態不動
+    db.upsertAsset({ source_id: src.id, source_path: otherDisk, filename: 'x.jpg', size: 3, dest_path: otherDisk, backup_status: 'done' });
+    const scoped = await verifyBackup({ db, root: mounted });
+    assert.equal(scoped.total, 1);
+    assert.equal(scoped.skipped, 1);
+    assert.equal(scoped.missing, 0);
+    assert.equal(db.listAssets({ search: 'x.jpg' }).rows[0].backup_status, 'done');
+  } finally {
+    db.close();
+    await cleanup(dir);
+  }
+});
+
 test('retryFailed：把失敗項目標回待備份', async () => {
   const dir = await makeTempDir('pb-retry-');
   const db = openIndex(path.join(dir, 'index.db'));
