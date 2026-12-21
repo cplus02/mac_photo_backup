@@ -1297,10 +1297,14 @@ function updateProgress(p) {
   const dTotal = d.total || 0;
   $('#progDlRow').hidden = dTotal === 0;
   if (dTotal) {
-    const dPct = Math.round((d.done / dTotal) * 100);
+    // 失敗的不能算成「已下載」：進度只計成功，失敗另外標出來
+    const dFailed = d.failed || 0;
+    const dOk = Math.max((d.done || 0) - dFailed, 0);
+    const dPct = Math.round((dOk / dTotal) * 100);
     $('#progDlBar').style.width = dPct + '%';
-    $('#progDl').textContent = fmtNum(d.done) + ' / ' + fmtNum(dTotal) + '（' + dPct + '%）';
-    $('#progDl').title = '已下載 ' + fmtNum(Math.max(d.done - (d.failed || 0), 0)) + '、失敗 ' + fmtNum(d.failed);
+    $('#progDl').textContent =
+      fmtNum(dOk) + ' / ' + fmtNum(dTotal) + (dFailed ? '（失敗 ' + fmtNum(dFailed) + '）' : '（' + dPct + '%）');
+    $('#progDl').title = '已下載 ' + fmtNum(dOk) + '、失敗 ' + fmtNum(dFailed) + '、共 ' + fmtNum(dTotal);
   }
 }
 
@@ -1374,6 +1378,18 @@ async function startBackup(sourceId) {
   updatePreview();
 }
 
+/** 下載失敗原因講成人看得懂的話：錯誤碼來自 core/applescript.js 的 errorCode()。 */
+const DOWNLOAD_ERROR_TEXT = {
+  'exported-file-not-found': 'Photos 沒有匯出檔案（匯出資料夾權限或 iCloud 狀態）',
+  timeout: '匯出逾時（iCloud 下載太慢）',
+  'automation-denied': '沒有「自動化 › Photos」權限',
+  'photos-unavailable': 'Photos 不在執行中或無法呼叫',
+};
+function downloadErrorText(code) {
+  if (!code) return '未知';
+  return DOWNLOAD_ERROR_TEXT[code] || String(code);
+}
+
 function handleBackupEvent(evt) {
   if (!evt || !evt.type) return;
   switch (evt.type) {
@@ -1421,7 +1437,14 @@ function handleBackupEvent(evt) {
       log('下載完成：' + (evt.filename || evt.uuid));
       break;
     case 'download_error':
-      log('下載失敗：' + evt.uuid + '（' + (evt.error || '未知') + '）');
+      log('下載失敗：' + evt.uuid + '（' + downloadErrorText(evt.error) + '）');
+      break;
+    case 'download_summary':
+      log(
+        '下載失敗 ' + fmtNum(evt.total) + ' 筆：' +
+          evt.byReason.map((r) => downloadErrorText(r.reason) + ' ×' + fmtNum(r.count)).join('、'),
+        'warn',
+      );
       break;
     case 'error':
       log('錯誤：' + evt.error + '（' + evt.asset + '）');
@@ -1442,6 +1465,7 @@ function handleBackupEvent(evt) {
         copy: { done: s.total, total: s.total, copied: s.copied, skipped: s.skipped, failed: s.failed },
         download: { done: dlDone, total: dlDone, failed: s.downloadFailed || 0 },
       });
+      if (s.downloadFailed) $('#progDl').title = '已下載 ' + fmtNum(s.downloaded || 0) + '、失敗 ' + fmtNum(s.downloadFailed) + '、共 ' + fmtNum(dlDone);
       $('#progLabel').textContent = s.total ? '完成' : '沒有待備份的照片';
       log(
         '完成：新增 ' + s.copied + '、略過 ' + s.skipped + (s.downloaded ? '、下載 ' + s.downloaded : '') +

@@ -380,6 +380,7 @@ ipcMain.handle('backup:start', async (_e, { sourceId, dryRun = false, template }
     db.touchSourceScan(sourceId);
 
     // 下載 lane：缺圖用 AppleScript 匯出，完成後立刻排進複製 lane（與既有照片同時進行）
+    const downloadErrors = new Map(); // 失敗原因統計，備份結束時彙總給使用者看
     const downloadFn = async (item) => {
       if (item.filePath) return item;
       const res = await lazy('applescript').exportOriginal({
@@ -387,7 +388,9 @@ ipcMain.handle('backup:start', async (_e, { sourceId, dryRun = false, template }
         destDir: path.join(stagingDir(), item.uuid),
       });
       if (!res.ok || !res.path) {
-        send('backup:event', { type: 'download_error', sourceId, uuid: item.uuid, error: res.error });
+        const reason = res.error || 'unknown';
+        downloadErrors.set(reason, (downloadErrors.get(reason) || 0) + 1);
+        send('backup:event', { type: 'download_error', sourceId, uuid: item.uuid, error: reason });
         return null;
       }
       send('backup:event', { type: 'download', sourceId, uuid: item.uuid, file: res.path });
@@ -412,6 +415,15 @@ ipcMain.handle('backup:start', async (_e, { sourceId, dryRun = false, template }
       ensureTarget,
       onEvent: (evt) => send('backup:event', evt),
     });
+    if (downloadErrors.size) {
+      const byReason = [...downloadErrors].map(([reason, count]) => ({ reason, count }));
+      send('backup:event', {
+        type: 'download_summary',
+        sourceId,
+        total: byReason.reduce((sum, r) => sum + r.count, 0),
+        byReason,
+      });
+    }
     // Live Photo：把 MOV 併回照片（只算一張），並記錄關聯
     if (!dryRun) await linkLivePhotos(source, [...input.available, ...input.downloads]);
     if (!dryRun) await cleanupStaging();
@@ -1107,7 +1119,10 @@ ipcMain.handle("duplicates:delete", async (_e, { assetIds }) => {
 });
 
 /* ---------- 來源資產蒐集（資料夾 / Photos） ---------- */
-const stagingDir = () => path.join(app.getPath("userData"), "photos-staging");
+// Photos 匯出（AppleScript）只能寫到它有權限的位置：實測 ~/Pictures 底下的資料夾會產生檔案，
+// 寫到 ~/Library/Application Support/<app>/… 或 ~/Desktop 會「exit 0 但資料夾空的」（沙盒／TCC 靜默失敗），
+// 造成每筆下載都是 exported-file-not-found。因此中繼目錄放在圖片檔案夾底下的隱藏資料夾。
+const stagingDir = () => path.join(app.getPath("pictures"), ".photo-backup-staging");
 
 async function collectFolderAssets(source, { signal, onEvent }) {
   const settings = getSettings();
