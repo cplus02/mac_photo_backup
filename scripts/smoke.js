@@ -76,12 +76,16 @@ function check(name, cond, detail) {
   check('檔案落在 年/日期/機種 路徑', fs.existsSync(path.join(dest, '2006', '2006-12-25', 'SONY ILCE-7', 'a.jpg')));
   check('影片依檔名日期歸類', fs.existsSync(path.join(dest, '2021', '2021-12-31', 'UNKNOWN_CAMERA', 'VID_20211231_235959.mov')));
 
-  // 3. 重跑全略過
+  // 3. 重跑：已備份的不再重掃（檔案是否還在由「驗證備份」負責）
   const again = await page.evaluate(async () => {
     const sources = await window.api.sources.list();
     return (await window.api.backupStart({ sourceId: sources[0].id })).summary;
   });
-  check('重跑全略過', again.skipped === 6 && again.copied === 0, JSON.stringify(again));
+  check(
+    '重跑不再重掃已備份（總數 0、不重複複製）',
+    again.total === 0 && again.copied === 0 && again.skipped === 0,
+    JSON.stringify(again),
+  );
 
   // 4. UI：重新載入資料
   await page.evaluate(() => window.location.reload());

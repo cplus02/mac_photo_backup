@@ -357,6 +357,58 @@ test('雙軌：目標還沒就緒時先下載缺圖，碟上線後才開始複�
   }
 });
 
+test('onlyPending：已備份的不再重跑，只處理待備份（總數＝待處理筆數）', async () => {
+  const ctx = await setupBase();
+  try {
+    const doneFile = path.join(ctx.src, 'done.jpg');
+    const newFile = path.join(ctx.src, 'new.jpg');
+    await fsp.writeFile(doneFile, await buildRealJpeg({ dateTimeOriginal: '2022:01:20 10:00:00', make: 'SONY', model: 'A7' }, { seed: 31 }));
+    await fsp.writeFile(newFile, await buildRealJpeg({ dateTimeOriginal: '2022:01:21 10:00:00', make: 'SONY', model: 'A7' }, { seed: 32 }));
+    const doneAsset = assetOf(doneFile, 'done.jpg');
+    doneAsset.size = (await fsp.stat(doneFile)).size;
+
+    // 第一次：done.jpg 正常備份
+    const first = await runBackupLanes({
+      db: ctx.db,
+      source: ctx.source,
+      assets: [doneAsset],
+      downloads: [],
+      root: ctx.dest,
+      template: DEFAULT_TEMPLATE,
+      onlyPending: true,
+    });
+    assert.equal(first.copied, 1);
+
+    // 第二次：done.jpg 已登記完成，不該再被 stat／重跑
+    const newAsset = assetOf(newFile, 'new.jpg');
+    newAsset.size = (await fsp.stat(newFile)).size;
+    const events = [];
+    const second = await runBackupLanes({
+      db: ctx.db,
+      source: ctx.source,
+      assets: [doneAsset, newAsset],
+      downloads: [],
+      root: ctx.dest,
+      template: DEFAULT_TEMPLATE,
+      onlyPending: true,
+      onEvent: (e) => events.push(e),
+    });
+
+    assert.equal(second.total, 1);
+    assert.equal(second.copied, 1);
+    assert.equal(second.skipped, 0);
+    const pendingOnly = events.find((e) => e.type === 'pending_only');
+    assert.ok(pendingOnly, '應該發出 pending_only 事件');
+    assert.deepEqual(
+      { total: pendingOnly.total, pending: pendingOnly.pending, skipped: pendingOnly.skipped },
+      { total: 2, pending: 1, skipped: 1 },
+    );
+  } finally {
+    ctx.db.close();
+    await cleanup(ctx.base);
+  }
+});
+
 test('雙軌：目標一直不就緒時回報 target_error（下載不會無限跑）', async () => {
   const ctx = await setupBase();
   try {

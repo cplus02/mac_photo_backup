@@ -360,6 +360,14 @@ class Index {
     );
   }
 
+  /** 已備份的來源識別：備份流程用來只挑「還沒備份」的項目，避免每次重掃整庫。 */
+  doneSourcePaths(sourceId) {
+    const rows = this.db
+      .prepare("SELECT source_path FROM assets WHERE source_id = ? AND backup_status = 'done'")
+      .all(sourceId);
+    return new Set(rows.map((r) => r.source_path));
+  }
+
   /** 依「目標檔案路徑」找已備份記錄：換電腦／重建索引後讓備份能對上既有檔案。 */
   findDoneByDestPath(destPath) {
     return (

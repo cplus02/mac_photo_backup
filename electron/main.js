@@ -399,6 +399,8 @@ ipcMain.handle('backup:start', async (_e, { sourceId, dryRun = false, template }
       source,
       assets: input.available,
       downloads: input.downloads,
+      // 已備份的交給「驗證備份」巡檢；備份只跑還處理的，不重掃整庫（否則每次都要重確認兩萬多筆）
+      onlyPending: true,
       downloadFn,
       downloadConcurrency: 1, // AppleScript 驅動 Photos 一次一張，避免搶同一個 App
       queueLimit: 40,

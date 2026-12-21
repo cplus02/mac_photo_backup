@@ -39,8 +39,6 @@ async function runBackupLanes(opts) {
   const {
     db,
     source,
-    assets = [],
-    downloads = [],
     downloadFn,
     root,
     expectedVolumeUuid = null,
@@ -52,6 +50,24 @@ async function runBackupLanes(opts) {
     pollMs = 40,
   } = opts;
   const template = normalizeTemplate(opts.template);
+
+  // 只處理「還沒備份」的項目：已備份檔案的巡檢交給「驗證備份」，
+  // 不在每次備份時把上萬筆已完成的逐一 stat 確認（那是重掃，不是備份）。
+  const collected = [...(opts.assets || []), ...(opts.downloads || [])];
+  const donePaths =
+    opts.onlyPending && db && typeof db.doneSourcePaths === 'function' ? db.doneSourcePaths(source.id) : null;
+  const keepPending = (list) => (donePaths ? list.filter((a) => !donePaths.has(a.path)) : list);
+  const assets = keepPending(opts.assets || []);
+  const downloads = keepPending(opts.downloads || []);
+  if (donePaths) {
+    const pending = assets.length + downloads.length;
+    emit(onEvent, {
+      type: 'pending_only',
+      total: collected.length,
+      pending,
+      skipped: collected.length - pending,
+    });
+  }
 
   // ensureTarget：由呼叫端提供（可先等外接碟上線）。有提供時「下載 lane 立刻開跑，複製 lane 才等碟」。
   const lazyTarget = typeof opts.ensureTarget === 'function';

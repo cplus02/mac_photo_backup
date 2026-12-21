@@ -1393,6 +1393,10 @@ function handleBackupEvent(evt) {
         $('#progLabel').textContent = '等待備份目標上線…（' + Math.round((evt.elapsedMs || 0) / 1000) + 's）';
       }
       break;
+    case 'pending_only':
+      // 已備份的不再重跑：這裡只告知略過幾筆，確認檔案還在請用「驗證備份」
+      if (evt.skipped > 0) log('只備份未處理的 ' + fmtNum(evt.pending) + ' 筆（已備份 ' + fmtNum(evt.skipped) + ' 筆略過）');
+      break;
     case 'progress':
       updateProgress(evt);
       break;
@@ -1438,7 +1442,7 @@ function handleBackupEvent(evt) {
         copy: { done: s.total, total: s.total, copied: s.copied, skipped: s.skipped, failed: s.failed },
         download: { done: dlDone, total: dlDone, failed: s.downloadFailed || 0 },
       });
-      $('#progLabel').textContent = '完成';
+      $('#progLabel').textContent = s.total ? '完成' : '沒有待備份的照片';
       log(
         '完成：新增 ' + s.copied + '、略過 ' + s.skipped + (s.downloaded ? '、下載 ' + s.downloaded : '') +
           (s.downloadFailed ? '、下載失敗 ' + s.downloadFailed : '') + (s.interrupted ? '（已中斷）' : ''),
