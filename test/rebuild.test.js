@@ -10,6 +10,57 @@ const { scanWithMeta } = require('../core/scanner');
 const { DEFAULT_TEMPLATE } = require('../core/rule');
 const { makeTempDir, cleanup } = require('./helpers/tmpdir');
 
+test('重建不加入全部備份、不混用單次備份，也不覆寫同路徑的使用者來源', async t => {
+  const root = await makeTempDir('pb-rebuild-');
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  t.after(() => cleanup(root));
+  await fsp.writeFile(path.join(root, 'a.jpg'), 'photo');
+  const rebuild = () => rebuildFromTarget({ db, root, readMeta: false });
+  const { sourceId } = await rebuild();
+  assert.deepEqual(db.listSources().filter(s => s.enabled), []);
+  assert.equal(db.getSource(sourceId).enabled, 0);
+  const once = db.getOrCreateHiddenSource();
+  assert.notEqual(once.id, sourceId);
+  const user = db.upsertSource({ kind: 'folder', path: root, label: '原檔' });
+  assert.notEqual(user.id, sourceId);
+  assert.equal((await rebuild()).sourceId, sourceId);
+  assert.deepEqual(db.listSources(), [user]);
+  assert.equal(db.getOrCreateHiddenSource().id, once.id);
+  assert.equal(db.findBySourcePath(user.id, path.join(root, 'a.jpg')), null);
+});
+
+test('舊重建來源依跨目標自指紀錄遷移，保留同名真實來源', async t => {
+  const base = await makeTempDir('pb-legacy-');
+  const file = path.join(base, 'index.db');
+  let db = openIndex(file);
+  t.after(() => db.close());
+  t.after(() => cleanup(base));
+  const root = path.join(base, 'target');
+  const register = p => db.upsertSource({ kind: 'folder', path: p, label: '備份目標（重建）' });
+  const old = register(root);
+  const user = register(path.join(base, 'user'));
+  const empty = register(path.join(base, 'empty'));
+  const scannedId = register(path.join(base, 'scanned')).id;
+  db.touchSourceScan(scannedId);
+  const scanned = db.getSource(scannedId);
+  db.activateTarget(root, 'A');
+  for (const s of [old, user, scanned]) {
+    if (s === scanned) db.activateTarget(s.path, 'A');
+    db.upsertAsset({ source_id: s.id, source_path: path.join(s.path, 'a.jpg'), filename: 'a.jpg',
+      size: 1, mtime: 1, kind: 'photo', dest_path: path.join(s === scanned ? s.path : root, 'a.jpg'), backup_status: 'done' });
+  }
+  db.activateTarget(base, 'B');
+  db.close();
+  db = openIndex(file);
+  assert.deepEqual(db.listSources(), [user, empty, scanned]);
+  assert.equal(db.getSource(old.id).enabled, 0);
+  db.activateTarget(root, 'A');
+  assert.equal(db.findBySourcePath(old.id, path.join(root, 'a.jpg')).backup_status, 'done');
+  await fsp.mkdir(root);
+  assert.equal((await rebuildFromTarget({ db, root })).sourceId, old.id);
+});
+
 test('重建索引：掃描備份目標後可查到已備份記錄', async () => {
   const base = await makeTempDir('pb-rebuild-');
   const db = openIndex(path.join(base, 'index.db'));

@@ -1,10 +1,10 @@
 'use strict';
 // Electron 端對端煙霧測試：真的開 App、真的備份檔案、驗證 UI 狀態。
-const { _electron: electron } = require('playwright');
+const { fork } = require('node:child_process');
+const { once } = require('node:events');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
 const { buildRealJpeg } = require('../test/helpers/realJpeg');
 const { makeFakeLibrary } = require('../test/helpers/photosLibrary');
@@ -15,38 +15,84 @@ function check(name, cond, detail) {
   console.log((cond ? 'PASS ' : 'FAIL ') + name + (detail ? ' — ' + detail : ''));
 }
 
-(async () => {
-  const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'pb-e2e-'));
-  const src = path.join(base, '來源');
-  const dest = path.join(base, '目標碟');
-  const userData = path.join(base, 'userData');
-  await fsp.mkdir(path.join(src, 'DCIM'), { recursive: true });
-  await fsp.mkdir(dest, { recursive: true });
-  await fsp.writeFile(path.join(src, 'DCIM', 'a.jpg'), await buildRealJpeg({ dateTimeOriginal: '2006:12:25 10:30:00', make: 'SONY', model: 'ILCE-7' }));
-  await fsp.writeFile(path.join(src, 'b.jpg'), await buildRealJpeg({ dateTimeOriginal: '2021:03:05 08:00:00', make: 'Canon', model: 'EOS R5' }, { seed: 7 }));
-  await fsp.writeFile(path.join(src, 'VID_20211231_235959.mov'), Buffer.alloc(48, 7));
-  // 完全重複：與 a.jpg 位元組相同的副本，用來測 SHA-256 重複偵測與 dedupe
-  await fsp.copyFile(path.join(src, 'DCIM', 'a.jpg'), path.join(src, 'dupe.jpg'));
-  // 真實檔案：HEIC（測大圖預覽後援）與影片（測首格／播放；用 ffmpeg 產生，沒有就跳過影片檢查）
-  const fixtureDir = path.join(__dirname, '..', 'test', 'fixtures');
-  await fsp.copyFile(path.join(fixtureDir, 'sample.heic'), path.join(src, 'IMG_0004.HEIC'));
-  let hasVideo = true;
-  try {
-    execFileSync('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15:duration=1',
-      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
-      path.join(src, 'VID_20200101_120000.mp4'),
-    ]);
-  } catch {
-    hasVideo = false;
+async function run(base) {
+  if (!/^\/private\/tmp\/pb-e2e-[A-Za-z0-9]+$/.test(base) || fs.realpathSync(base) !== base ||
+      process.env.HOME !== base || process.env.TMPDIR !== base || process.env.CFFIXED_USER_HOME !== base) {
+    throw Error('測試根目錄未隔離');
   }
-
-  const app = await electron.launch({
-    args: ['.'],
-    cwd: path.join(__dirname, '..'),
-    env: Object.assign({}, process.env, { PHOTO_BACKUP_USER_DATA: userData }),
+  // 呼叫端提前關閉輸出管線時，不讓 EPIPE 跳過 Electron 的 finally。
+  process.stdout.on('error', err => {
+    if (err.code !== 'EPIPE') throw err;
   });
+  const { _electron: electron } = require('playwright');
+  let app, closing, cancelled = false;
+  const close = () => closing ??= app.close();
+  const stop = () => {
+    if (cancelled) return;
+    cancelled = true;
+    // close 或 launch 卡住時，讓 Playwright 的 exit handler 終止本次 Electron。
+    setTimeout(() => process.exit(1), 5000).unref();
+    if (app) close().catch(console.error);
+  };
+  process.on('message', stop);
+  const disconnected = () => {
+    // 父程序可能在送出 stop 後才消失；等 worker 停止寫入再接手清理。
+    process.once('exit', () => cleanup(base));
+    stop();
+  };
+  if (process.connected) {
+    process.once('disconnect', disconnected);
+    process.channel.unref();
+  } else disconnected();
+  try {
+    const pictures = path.join(base, 'Pictures');
+    for (const dir of ['Pictures', 'Volumes', 'Trash', 'userData']) await fsp.mkdir(path.join(base, dir));
+    const defaultLibrary = path.join(pictures, 'Photos Library.photoslibrary');
+    await fsp.rename((await makeFakeLibrary(pictures)).lib, defaultLibrary);
+    const fixture = new (require('node:sqlite').DatabaseSync)(path.join(defaultLibrary, 'database', 'Photos.sqlite'));
+    const insert = fixture.prepare(`INSERT INTO ZASSET (ZUUID,ZFILENAME,ZDIRECTORY,ZDATECREATED,ZKIND,ZTRASHEDSTATE)
+      VALUES (?,?,'A',12345,0,0)`);
+    for (let i = 0; i < 100; i++) insert.run('TEST-' + i, 'TEST-' + i + '.jpg');
+    fixture.close();
+    const src = path.join(base, '來源');
+    const dest = path.join(base, '目標碟');
+    const userData = path.join(base, 'userData');
+    await fsp.mkdir(path.join(src, 'DCIM'), { recursive: true });
+    await fsp.mkdir(dest, { recursive: true });
+    await fsp.writeFile(path.join(src, 'DCIM', 'a.jpg'), await buildRealJpeg({ dateTimeOriginal: '2006:12:25 10:30:00', make: 'SONY', model: 'ILCE-7' }));
+    await fsp.writeFile(path.join(src, 'b.jpg'), await buildRealJpeg({ dateTimeOriginal: '2021:03:05 08:00:00', make: 'Canon', model: 'EOS R5' }, { seed: 7 }));
+    await fsp.writeFile(path.join(src, 'VID_20211231_235959.mov'), Buffer.alloc(48, 7));
+    // 完全重複：與 a.jpg 位元組相同的副本，用來測 SHA-256 重複偵測與 dedupe
+    await fsp.copyFile(path.join(src, 'DCIM', 'a.jpg'), path.join(src, 'dupe.jpg'));
+    // 真實檔案：HEIC（測大圖預覽後援）與影片（測首格／播放；用 ffmpeg 產生，沒有就跳過影片檢查）
+    const fixtureDir = path.join(__dirname, '..', 'test', 'fixtures');
+    await fsp.copyFile(path.join(fixtureDir, 'sample.heic'), path.join(src, 'IMG_0004.HEIC'));
+    let hasVideo = true;
+    try {
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15:duration=1',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+        path.join(src, 'VID_20200101_120000.mp4'),
+      ]);
+    } catch {
+      hasVideo = false;
+    }
+
+    if (cancelled) throw new Error('測試中斷');
+    app = await electron.launch({
+      args: [path.join(__dirname, 'smoke-main.js'), '--user-data-dir=' + userData],
+      cwd: path.join(__dirname, '..'),
+      env: { HOME: base, CFFIXED_USER_HOME: base, TMPDIR: base, PATH: process.env.PATH, PHOTO_BACKUP_USER_DATA: userData },
+    });
+    if (cancelled) throw new Error('測試中斷');
+    await exercise(base, app, src, dest, defaultLibrary, hasVideo);
+  } finally {
+    if (app) await close();
+  }
+}
+
+async function exercise(base, app, src, dest, defaultLibrary, hasVideo) {
   const page = await app.firstWindow();
   const errors = [];
   page.on('console', (m) => {
@@ -310,9 +356,14 @@ function check(name, cond, detail) {
   const revealOk = await page.evaluate(async () => {
     const list = await window.api.assets.list({});
     const a = list.rows.find((r) => r.dest_path) || list.rows[0];
-    return { result: await window.api.reveal(a.dest_path || a.source_path), hasDest: Boolean(a.dest_path) };
+    const target = a.dest_path || a.source_path;
+    return { result: await window.api.reveal(target), target };
   });
-  check('「在 Finder 顯示」可正常呼叫', revealOk.result === true, JSON.stringify(revealOk));
+  const opened = await page.evaluate(p => window.api.open(p), dest);
+  const calls = await app.evaluate(({ app }) => app.smokeShellCalls);
+  check('「在 Finder 顯示」只呼叫隔離殼層', revealOk.result === true && calls.length === 2 &&
+    calls[0].method === 'showItemInFolder' && calls[0].target === revealOk.target &&
+    calls[1].method === 'openPath' && calls[1].target === dest && opened === true, JSON.stringify(calls));
 
   const ctx = await page.evaluate(() => {
     const t = document.querySelector('#gridRoot .tile');
@@ -512,6 +563,7 @@ function check(name, cond, detail) {
   );
 
   // 9b3b. 外接碟晚到：用磁碟映像模擬（掛載前顯示等待、掛上後自動接上）
+  const mount = path.join(base, 'Volumes', 'PB_LATE_TEST');
   const imgPath = path.join(base, 'late-vol.dmg');
   execFileSync('hdiutil', ['create', '-size', '20m', '-fs', 'APFS', '-volname', 'PB_LATE_TEST', '-quiet', imgPath]);
   const lateRoot = '/Volumes/PB_LATE_TEST/photo_backup';
@@ -530,8 +582,9 @@ function check(name, cond, detail) {
     text: document.querySelector('#envText').textContent,
     dot: getComputedStyle(document.querySelector('#envBadge .dot')).backgroundColor,
   }));
+  check('外接碟未上線時不會在 /Volumes 亂建目錄', !fs.existsSync(mount));
   // 掛上磁碟映像（＝外接碟現在才上線），背景輪詢應自動恢復
-  execFileSync('hdiutil', ['attach', '-quiet', imgPath]);
+  execFileSync('hdiutil', ['attach', '-nobrowse', '-mountpoint', mount, '-quiet', imgPath]);
   let afterLate;
   let recovered = true;
   try {
@@ -544,14 +597,14 @@ function check(name, cond, detail) {
     recovered = false;
     afterLate = await page.evaluate(() => ({ text: document.querySelector('#envText').textContent, dot: '' }));
   } finally {
-    execFileSync('hdiutil', ['detach', '/Volumes/PB_LATE_TEST', '-quiet']);
+    detach(base);
   }
   check(
     '外接碟晚到時會自動接上（不需手動重選目標）',
     recovered && afterLate.text.includes('已連接') && afterLate.dot === 'rgb(26, 155, 80)',
     JSON.stringify({ beforeLate, afterLate }),
   );
-  check('外接碟未上線時不會在 /Volumes 亂建目錄', !fs.existsSync('/Volumes/PB_LATE_TEST/photo_backup') || recovered);
+
 
   // 9b4. 碟真的沒上線時，會重試多次才回報（不是查一次就判死）
   const ghostRoot = '/Volumes/PB_GHOST_' + Date.now() + '/photo_backup';
@@ -564,7 +617,7 @@ function check(name, cond, detail) {
     ghostRes.ok === false && ghostRes.reason === 'not_mounted' && ghostRes.attempts >= 3,
     JSON.stringify(ghostRes),
   );
-  check('判定未連接時不會在 /Volumes 建立目錄', !fs.existsSync('/Volumes/PB_GHOST_' + ghostRoot.split('_').pop().split('/')[0]));
+  check('判定未連接時不會在 /Volumes 建立目錄', !fs.existsSync(path.join(base, path.dirname(ghostRoot))));
 
   // 還原成可用目標後燈號要變綠
   await page.evaluate(async (d) => {
@@ -597,7 +650,9 @@ function check(name, cond, detail) {
   await page.waitForTimeout(250);
   // 從 UI 實際跑一次（全部來源），讓進度條有數字
   await page.click('#btnStartBackup');
-  await page.waitForFunction(() => document.querySelector('#progLabel').textContent === '完成', null, { timeout: 60000 });
+  // 同一假目標的檔案都已備份：必須是空工作成功，不得接受部分完成或取消。
+  await page.waitForFunction(() => document.querySelector('#progLabel').textContent === '沒有待備份的照片'
+    && document.querySelector('#progCopy').textContent === '0 / 0', null, { timeout: 60000 });
   await page.waitForTimeout(200);
   const progressUi = await page.evaluate(() => ({
     copy: document.querySelector('#progCopy').textContent,
@@ -664,10 +719,9 @@ function check(name, cond, detail) {
   }));
   check('重複頁顯示 1 組 / 2 張 / 完全相同', dupUi.groups === 1 && dupUi.items === 2 && dupUi.tag.includes('完全相同'), JSON.stringify(dupUi));
 
-  // 刪除備份區重複檔（二次確認對話框要按確定）；先還原目標路徑（9b 曾改成不存在的最長路徑）
-  await page.evaluate(async (d) => {
-    await window.api.settings.patch({ backupRoot: d, backupVolumeUUID: null });
-  }, dest);
+  // 9b2 已還原並驗證目標，保留其 UUID，避免切換到未識別卷宗的索引。
+  const active = await page.evaluate(() => window.api.settings.get());
+  if (active.backupRoot !== dest || !active.backupVolumeUUID) throw new Error('測試目標或卷宗不符');
   page.once('dialog', (d) => d.accept());
   await page.evaluate(() => {
     const box = document.querySelector('#dupRoot input[data-sel]');
@@ -676,21 +730,19 @@ function check(name, cond, detail) {
   });
   await page.waitForTimeout(150);
   await page.click('#btnDupDelete');
-  await page.waitForTimeout(800);
+  await page.waitForFunction(() => document.querySelector('#logBox').textContent.includes('重複刪除：成功 0、已不存在 0、阻擋 1'));
   const afterDelete = await page.evaluate(async () => {
     const stats = await window.api.assets.stats();
     return { pending: stats.pending, done: stats.done };
   });
-  // dedupe 讓兩筆資產共用同一個備份檔，刪掉後兩筆都要回到待備份
-  check('刪除備份區副本後共用該檔的資產回到待備份', afterDelete.pending === 2 && afterDelete.done === 4, JSON.stringify(afterDelete));
+  // 共用唯一實體檔時，不可讓單筆刪除破壞保留項目。
+  const shared = path.join(dest, '2006', '2006-12-25', 'SONY ILCE-7', 'a.jpg');
+  check('阻擋刪除共用檔，原始內容與兩筆備份索引都保留', afterDelete.pending === 0 && afterDelete.done === 6
+    && fs.existsSync(shared) && fs.readFileSync(shared).equals(fs.readFileSync(path.join(src, 'DCIM', 'a.jpg'))), JSON.stringify(afterDelete));
 
-  // 9d. Photos 圖庫唯讀讀取（本機沒有圖庫時跳過）
+  // 9d. 預設圖庫必須是暫存 HOME 下的測試資料，不允許跳過。
   const lib = await page.evaluate(() => window.api.photos.library(null));
-  if (lib.exists) {
-    check('Photos 圖庫可唯讀讀取', lib.count > 100, JSON.stringify({ count: lib.count, missing: lib.missing, db: lib.dbPath }));
-  } else {
-    console.log('SKIP Photos 圖庫不存在（此機器沒有 Photos 圖庫）');
-  }
+  check('Photos 圖庫可唯讀讀取', lib.path === defaultLibrary && lib.count > 100, JSON.stringify(lib));
 
   // 9e. Photos 來源端對端（假圖庫，不動真實圖庫、不觸發 iCloud 下載）
   const fake = await makeFakeLibrary(base);
@@ -818,7 +870,7 @@ function check(name, cond, detail) {
   }));
   check(
     '總覽 8 張（Live Photo 的 MOV 併入照片只算一張）',
-    dash.total === '8' && dash.done === '6' && dash.pending === '2',
+    dash.total === '8' && dash.done === '8' && dash.pending === '0',
     JSON.stringify(dash),
   );
 
@@ -1347,14 +1399,70 @@ function check(name, cond, detail) {
 
   check('無 console 錯誤', errors.length === 0, errors.slice(0, 3).join(' | '));
 
-  await page.screenshot({ path: path.join(base, 'dash.png') });
-  await app.close();
+  await page.screenshot();
 
   const failed = results.filter((r) => !r.ok);
   console.log('\n' + (results.length - failed.length) + '/' + results.length + ' 通過');
-  await fsp.rm(base, { recursive: true, force: true });
-  process.exit(failed.length ? 1 : 0);
-})().catch((err) => {
+  process.exitCode = failed.length ? 1 : 0;
+}
+
+function images(base) {
+  const plist = execFileSync('hdiutil', ['info', '-plist']);
+  const info = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'], { input: plist }));
+  return info.images.filter(image => image['image-path'] === path.join(base, 'late-vol.dmg'));
+}
+
+function detach(base) {
+  const mount = path.join(base, 'Volumes', 'PB_LATE_TEST');
+  for (const image of images(base)) {
+    const entities = image['system-entities'];
+    if (entities.some(e => e['mount-point'] && e['mount-point'] !== mount)) throw Error('非預期掛載位置');
+    const device = entities[0]['dev-entry'];
+    if (!/^\/dev\/disk\d+$/.test(device)) throw Error('非預期磁碟裝置');
+    execFileSync('hdiutil', ['detach', device, '-quiet']);
+  }
+}
+
+function cleanup(base) {
+  if (!fs.existsSync(base)) return;
+  detach(base);
+  if (images(base).length || execFileSync('/sbin/mount', { encoding: 'utf8' }).includes(` on ${base}`)) {
+    throw Error(`仍有掛載，保留 ${base}`);
+  }
+  fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 });
+}
+
+// 正常由父程序等 worker 退出後清理，避免同時卸載。
+async function supervise() {
+  let worker, interrupted, watchdog;
+  const stop = signal => {
+    if (interrupted) return;
+    interrupted = signal;
+    if (!worker) return;
+    // IPC 沒送達時只通知這次 fork 的 worker，由 Playwright 關閉自己的 Electron。
+    watchdog = setTimeout(() => worker.kill('SIGINT'), 8000);
+    if (worker.connected) worker.send('stop', () => {});
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  process.on('SIGHUP', stop);
+  const base = await fsp.mkdtemp('/private/tmp/pb-e2e-');
+  try {
+    if (interrupted) return; // 建立目錄期間收到訊號
+    worker = fork(__filename, [base], {
+      detached: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      env: { ...process.env, HOME: base, CFFIXED_USER_HOME: base, TMPDIR: base },
+    });
+    const [code] = await once(worker, 'exit');
+    process.exitCode = code ?? 1;
+  } finally {
+    clearTimeout(watchdog);
+    if (interrupted) process.exitCode = 128 + require('node:os').constants.signals[interrupted];
+    cleanup(base);
+  }
+}
+
+(process.send ? run(process.argv[2]) : supervise()).catch(err => {
   console.error('E2E 失敗：', err);
-  process.exit(1);
+  process.exitCode = 1;
 });

@@ -22,7 +22,7 @@ test('schema 遷移：v1 舊資料庫會自動補上新欄位並升級版本', a
 
   const db = openIndex(dbPath);
   try {
-    assert.equal(db.version, 4);
+    assert.equal(db.version, 5);
     assert.equal(db.migration.migrated, true);
     // 舊資料還在
     const row = db.getAsset(1);
@@ -157,7 +157,7 @@ test('query：排序、日期區間與隱藏 Live Photo 的 MOV', async () => {
   }
 });
 
-test('registerAsset：新資產登記為 pending，既有已備份不被打回 pending', async () => {
+test('registerAsset：新資產與大小變更需備份，同版本保留完成狀態', async () => {
   const dir = await makeTempDir('pb-register-');
   const db = openIndex(path.join(dir, 'index.db'));
   try {
@@ -177,7 +177,7 @@ test('registerAsset：新資產登記為 pending，既有已備份不被打回 p
       source_id: src.id,
       source_path: '/r/done.jpg',
       filename: 'done.jpg',
-      size: 99,
+      size: 10,
       captured_at: '2020-01-02',
       camera_model: 'X',
       kind: 'photo',
@@ -185,14 +185,19 @@ test('registerAsset：新資產登記為 pending，既有已備份不被打回 p
     const kept = db.findBySourcePath(src.id, '/r/done.jpg');
     assert.equal(kept.backup_status, 'done');
     assert.equal(kept.dest_path, '/target/done.jpg');
-    assert.equal(kept.size, 99, '檔案資訊要更新');
+    assert.equal(kept.size, 10);
     assert.equal(kept.captured_at, '2020-01-02');
+
+    const changed = db.registerAsset({ ...kept, size: 99 });
+    assert.equal(changed.backup_status, 'pending');
+    assert.equal(changed.dest_path, null);
+    assert.equal(changed.size, 99);
 
     // 新資產
     db.registerAsset({ source_id: src.id, source_path: '/r/new.jpg', filename: 'new.jpg', size: 5, captured_at: '2021-02-03', kind: 'photo' });
     assert.equal(db.findBySourcePath(src.id, '/r/new.jpg').backup_status, 'pending');
-    assert.equal(db.stats().pending, 1);
-    assert.equal(db.listAssets({ status: 'pending' }).total, 1);
+    assert.equal(db.stats().pending, 2);
+    assert.equal(db.listAssets({ status: 'pending' }).total, 2);
   } finally {
     db.close();
     await cleanup(dir);
@@ -300,7 +305,7 @@ test('schema 遷移：v3 舊庫（缺 hidden）會補上欄位，sources 查詢�
 
   const db = openIndex(dbPath);
   try {
-    assert.equal(db.version, 4);
+    assert.equal(db.version, 5);
     const sources = db.listSources(); // 這行就是舊版會拋「no such column: hidden」的地方
     assert.equal(sources.length, 1);
     assert.equal(sources[0].hidden, 0);

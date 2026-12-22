@@ -4,6 +4,9 @@
 // 2) pHash（DCT 低頻 8x8）→ 漢明距離 + 尺寸/長寬比門檻 → union-find 分群
 //    候選配對用 8 個位元組 bucket（漢明距離 < 8 時必定至少一個位元組相同），避免 O(n²) 全比對。
 
+const { stat } = require('node:fs/promises');
+const { isAbsolute } = require('node:path');
+const { setImmediate: yieldTurn } = require('node:timers/promises');
 const { sha256File } = require('./hash');
 const { phash, imageInfo } = require('./image');
 
@@ -69,12 +72,15 @@ function makeUnionFind() {
     }
     return root;
   };
-  const union = (a, b) => {
+  // 合併時保留組內最大邊距，避免輸出時再同步掃描所有配對。
+  const distances = new Map();
+  const union = (a, b, distance = 0) => {
     const ra = find(a);
     const rb = find(b);
     if (ra !== rb) parent.set(ra, rb);
+    distances.set(rb, Math.max(distance, distances.get(ra) || 0, distances.get(rb) || 0));
   };
-  return { find, union, parent };
+  return { find, union, maxDistance: (i) => distances.get(find(i)) || 0 };
 }
 
 /**
@@ -102,10 +108,19 @@ async function detectDuplicates(assets, options = {}) {
   report('hash', 0);
   for (const asset of list) {
     if (aborted()) break;
+    const photos = asset.source_path?.startsWith('photos://');
+    const file = photos ? asset.dest_path : asset.source_path;
+    // Photos 沒有實體備份時，不可以舊快取認定仍有可處理的副本。
+    if (photos && (typeof file !== 'string' || !isAbsolute(file) || !(await stat(file).catch(() => null))?.isFile())) {
+      skippedIds.add(idOf(asset));
+      records.push({ asset, id: idOf(asset), skipped: true });
+      report('hash', records.length);
+      continue;
+    }
     let sha = typeof asset.sha256 === 'string' && asset.sha256 ? asset.sha256 : null;
     if (!sha) {
       try {
-        sha = await sha256File(asset.source_path);
+        sha = await sha256File(file);
       } catch {
         sha = null;
         skippedIds.add(idOf(asset));
@@ -119,7 +134,7 @@ async function detectDuplicates(assets, options = {}) {
       }
     }
     records.push({
-      asset,
+      asset, file,
       id: idOf(asset),
       sha,
       phash: normalizeHash(asset.phash2) || normalizeHash(asset.phash),
@@ -136,8 +151,8 @@ async function detectDuplicates(assets, options = {}) {
     report('phash', 0);
     for (const record of records) {
       if (aborted()) break;
-      if (!record.phash) {
-        const hex = await phash(record.asset.source_path);
+      if (!record.skipped && !record.phash) {
+        const hex = await phash(record.file);
         if (hex) {
           record.phash = hex;
           if (typeof onHash === 'function') {
@@ -152,8 +167,8 @@ async function detectDuplicates(assets, options = {}) {
           skippedIds.add(record.id);
         }
       }
-      if (!record.width || !record.height) {
-        const info = await imageInfo(record.asset.source_path);
+      if (!record.skipped && (!record.width || !record.height)) {
+        const info = await imageInfo(record.file);
         if (info) {
           record.width = info.width;
           record.height = info.height;
@@ -185,7 +200,7 @@ async function detectDuplicates(assets, options = {}) {
   }
 
   // ---- 4) 近似重複：LSH bucket + union-find ----
-  const similarEdges = new Map(); // pairKey -> distance（只記相似邊，用來算組內最大距離）
+  let candidates = 0;
   const hashed = records.filter((r) => r.phash && !r.skipped);
   if (hashed.length > 1 && !aborted()) {
     let compared = 0;
@@ -205,11 +220,15 @@ async function detectDuplicates(assets, options = {}) {
 
     const seenPairs = new Set();
     const pairKey = (i, j) => (i < j ? i + ':' + j : j + ':' + i);
-    for (let b = 0; b < 8 && !aborted(); b += 1) {
+    compare: for (let b = 0; b < 8 && !aborted(); b += 1) {
       for (const bucket of buckets[b].values()) {
         if (bucket.length < 2) continue;
         for (let x = 0; x < bucket.length; x += 1) {
           for (let y = x + 1; y < bucket.length; y += 1) {
+            if (signal && ++candidates % 4096 === 0) {
+              await yieldTurn();
+              if (aborted()) break compare;
+            }
             const i = bucket[x];
             const j = bucket[y];
             const key = pairKey(i, j);
@@ -218,12 +237,11 @@ async function detectDuplicates(assets, options = {}) {
             const a = hashed[i];
             const bRec = hashed[j];
             if (a.sha && a.sha === bRec.sha) continue; // 完全相同的不重複算近似
-            if (!sizeSimilar(a.asset, bRec.asset)) continue;
+            if (!sizeSimilar(a, bRec)) continue;
             const distance = hamming(a.phash, bRec.phash);
             compared += 1;
             if (distance <= threshold) {
-              similarEdges.set(key, distance);
-              uf.union(indexOfId.get(a.id), indexOfId.get(bRec.id));
+              uf.union(indexOfId.get(a.id), indexOfId.get(bRec.id), distance);
             }
           }
         }
@@ -245,14 +263,7 @@ async function detectDuplicates(assets, options = {}) {
     if (members.length < 2) continue;
     const shas = new Set(members.map((m) => m.record.sha).filter(Boolean));
     const allSameSha = shas.size === 1 && members.every((m) => m.record.sha);
-    let maxDistance = 0;
-    for (let i = 0; i < members.length; i += 1) {
-      for (let j = i + 1; j < members.length; j += 1) {
-        const key = members[i].index < members[j].index ? members[i].index + ':' + members[j].index : members[j].index + ':' + members[i].index;
-        const d = similarEdges.get(key);
-        if (d !== undefined && d > maxDistance) maxDistance = d;
-      }
-    }
+    const maxDistance = uf.maxDistance(members[0].index);
     groups.push({
       kind: allSameSha ? 'exact' : 'similar',
       ids: members.map((m) => m.record.id),
@@ -267,7 +278,7 @@ async function detectDuplicates(assets, options = {}) {
     .filter((r) => r.sha || r.phash)
     .map((r) => ({ id: r.id, sha256: r.sha, phash2: r.phash }));
 
-  return { groups, scanned: records.length, skipped: skippedIds.size, threshold, updated };
+  return { groups, cancelled: aborted(), scanned: records.length, skipped: skippedIds.size, threshold, updated };
 }
 
 module.exports = { detectDuplicates, hamming, DEFAULT_THRESHOLD, sizeSimilar };

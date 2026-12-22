@@ -103,6 +103,40 @@ test('備份：同名不同內容加尾碼，不覆蓋', async () => {
   }
 });
 
+for (const [label, same, stale, rename] of [
+  ['同名等大異內容', false, undefined, false],
+  ['無 hash 等大異內容', false, false, false],
+  ['無 hash 同內容', true, false, false],
+  ['同名舊 hash 誤中', false, true, false],
+  ['異名舊 hash 誤中', false, true, true],
+]) {
+  test(`備份：${label} 依目標實際內容判斷`, async () => {
+    const { base, src, dest, db, source, assets } = await setup();
+    try {
+      const asset = assets.find((a) => a.filename.endsWith('.mov'));
+      const opts = { db, source, root: dest, template: DEFAULT_TEMPLATE };
+      await runBackup({ ...opts, assets: [asset] });
+      const old = db.findBySourcePath(source.id, asset.path);
+      const filename = rename ? 'other.mov' : asset.filename;
+      const file = path.join(src, 'trip', filename);
+      const bytes = Buffer.alloc(asset.size, same ? 1 : 2);
+      await fsp.writeFile(file, bytes);
+      const sha = await require('../core/hash').sha256File(file);
+      if (stale !== undefined) db.setSha256(old.id, stale ? sha : null);
+      const result = await runBackup({ ...opts, assets: [{ ...asset, path: file, filename }] });
+      assert.equal(result.copied, same ? 0 : 1);
+      const row = db.findBySourcePath(source.id, file);
+      assert.equal(row.sha256, sha);
+      assert.equal(row.dest_path === old.dest_path, same);
+      assert.deepEqual(await fsp.readFile(row.dest_path), bytes);
+      assert.deepEqual(await fsp.readFile(old.dest_path), Buffer.alloc(asset.size, 1));
+    } finally {
+      db.close();
+      await cleanup(base);
+    }
+  });
+}
+
 test('備份：相同內容只複製一份（dedupe）', async () => {
   const base = await makeTempDir('pb-dedupe-');
   try {

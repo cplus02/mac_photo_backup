@@ -58,7 +58,7 @@ async function findLibrary(customPath) {
   let exists = false;
   let reason = null;
   try {
-    exists = fs.statSync(dbPath).isFile();
+    exists = (await fs.promises.stat(dbPath)).isFile();
     if (!exists) reason = 'not_found';
   } catch (err) {
     // 未取得「全磁碟存取」時圖庫路徑會 EPERM/EACCES，要能與「沒有圖庫」區分
@@ -195,7 +195,7 @@ function loadRows(db) {
   return db.prepare(sql).all();
 }
 
-function toAsset(row, libraryPath) {
+function toAsset(row, libraryPath, deferStat) {
   const filename = displayFilename(row);
   const mediaKind = numOrNull(row.mediaKind);
   const kind = kindFor({ filename, uti: row.uti, mediaKind });
@@ -203,7 +203,7 @@ function toAsset(row, libraryPath) {
   const originalPath = row.filename
     ? path.join(libraryPath, ORIGINALS_DIR, dir, String(row.filename))
     : null;
-  const hasOriginal = originalPath ? isFile(originalPath) : false;
+  const hasOriginal = deferStat ? undefined : Boolean(originalPath && isFile(originalPath));
   const make = textOrNull(row.make);
   const model = textOrNull(row.model);
   const date = coreDataDate(row.created, row.tzOffset);
@@ -221,7 +221,7 @@ function toAsset(row, libraryPath) {
       height: numOrNull(row.height),
       size: numOrNull(row.origSize),
       kind,
-      originalPath: hasOriginal ? originalPath : null,
+      originalPath: deferStat || hasOriginal ? originalPath : null,
       hasOriginal,
       liveVideo: null,
     },
@@ -238,13 +238,22 @@ function toAsset(row, libraryPath) {
  * @returns {Array<object>}
  */
 function listLibraryAssets(libraryPath) {
+  return readAssets(libraryPath, false);
+}
+
+// 給非同步收集器：originalPath 是待檢查的候選路徑，影片保留自己的完整 DB metadata。
+function listLibraryCandidates(libraryPath) {
+  return readAssets(libraryPath, true);
+}
+
+function readAssets(libraryPath, deferStat) {
   const { libraryPath: lib, dbPath } = resolveLibraryPath(libraryPath);
-  if (!dbPath || !isFile(dbPath)) return [];
+  if (!deferStat && !isFile(dbPath)) return [];
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const rows = loadRows(db);
-    const entries = rows.map((row) => toAsset(row, lib));
+    const entries = rows.map((row) => toAsset(row, lib, deferStat));
 
     // 影片列依原始檔名 stem 配對到照片列（Live Photo）。
     const stillsByStem = new Map();
@@ -263,35 +272,29 @@ function listLibraryAssets(libraryPath) {
     });
 
     const merged = new Set();
-    const claimed = new Set();
+    // Live 短片約 3 秒；缺時間、超出範圍或非 HEIC/JPEG + MOV 時保留兩筆。
     for (const [stem, videoIndexes] of videosByStem) {
       const stillIndexes = stillsByStem.get(stem);
-      if (!stillIndexes || stillIndexes.length === 0) continue;
-      for (const videoIndex of videoIndexes) {
-        const video = entries[videoIndex];
-        // 一張照片只併一支影片；優先配對非 RAW 的照片，其次取拍攝時間最接近者。
-        const candidate = stillIndexes
-          .filter((i) => !claimed.has(i))
-          .sort((l, r) => {
-            const lRaw = entries[l].asset.kind === 'raw' ? 1 : 0;
-            const rRaw = entries[r].asset.kind === 'raw' ? 1 : 0;
-            if (lRaw !== rRaw) return lRaw - rRaw;
-            const d = Math.abs((entries[l].createdMs || 0) - (video.createdMs || 0));
-            const e = Math.abs((entries[r].createdMs || 0) - (video.createdMs || 0));
-            return d - e;
-          })[0];
-        if (candidate === undefined) break;
-        claimed.add(candidate);
-        const still = entries[candidate];
-        still.asset.kind = 'live';
-        still.asset.liveVideo = {
-          uuid: video.asset.uuid,
-          filename: video.asset.filename,
-          size: video.asset.size,
-          originalPath: video.asset.originalPath,
-          hasOriginal: video.asset.hasOriginal,
-        };
-        merged.add(videoIndex);
+      if (!stillIndexes) continue;
+      const pairs = [];
+      for (const v of videoIndexes) {
+        const video = entries[v];
+        if (video.createdMs === null || !/\.mov$/i.test(video.asset.filename)) continue;
+        for (const i of stillIndexes) {
+          const still = entries[i];
+          if (still.createdMs === null || !/\.(heic|jpe?g)$/i.test(still.asset.filename)) continue;
+          const delta = Math.abs(still.createdMs - video.createdMs);
+          if (delta <= 3000) pairs.push({ i, v, delta });
+        }
+      }
+      for (const { i, v } of pairs.sort((a, b) => a.delta - b.delta)) {
+        const still = entries[i].asset;
+        if (still.liveVideo || merged.has(v)) continue;
+        const video = entries[v].asset;
+        const { uuid, filename, size, originalPath, hasOriginal } = video;
+        still.kind = 'live';
+        still.liveVideo = deferStat ? video : { uuid, filename, size, originalPath, hasOriginal };
+        merged.add(v);
       }
     }
 
@@ -318,4 +321,4 @@ function listLibraryAssets(libraryPath) {
   }
 }
 
-module.exports = { DEFAULT_LIBRARY, findLibrary, listLibraryAssets };
+module.exports = { DEFAULT_LIBRARY, findLibrary, listLibraryAssets, listLibraryCandidates };

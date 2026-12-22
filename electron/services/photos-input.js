@@ -1,0 +1,183 @@
+'use strict';
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const photos = require('../../core/photos');
+const { exportWithRetry } = require('../../core/applescript');
+const { VIDEO_EXT } = require('../../core/kind');
+
+function descriptor(asset, label, photoPath = null) {
+  const { uuid, filename, date, dateSource, make, model, camera, width, height, kind } = asset;
+  return {
+    uuid, path: photoPath ? photoPath + '#video' : 'photos://' + uuid, photoPath,
+    relPath: filename, filename, ext: path.extname(filename).toLowerCase(),
+    date, dateSource, make, model, camera, lens: null, width, height, kind,
+    sourceLabel: label, size: asset.size || 0,
+  };
+}
+
+// 只用於目錄規則；影片的索引資料與實際檔名仍取自影片本身。
+function liveArchiveMeta({ date, make, model, camera, filename }) {
+  return { date, make, model, camera, filename, kind: 'live' };
+}
+
+function syntheticVideo(item, filename, size) {
+  return { ...item, path: item.path + '#video', photoPath: item.path, kind: 'video',
+    archiveMeta: liveArchiveMeta(item), filename, relPath: filename, ext: '.mov',
+    width: null, height: null, size, synthetic: true };
+}
+
+async function collectPhotosInput(source, {
+  db, signal, onEvent = () => {}, downloadMissing = true, includeVideos = true,
+} = {}) {
+  const lib = await photos.findLibrary(source.path);
+  if (!lib.exists) throw new Error('找不到 Photos 圖庫（可能需要全磁碟存取權限）');
+  const list = photos.listLibraryCandidates(lib.path);
+  const sourceId = source.id;
+  onEvent({ type: 'library', sourceId, total: list.length });
+  const available = [], downloads = [], entries = [];
+  // Photos 沒有獨立影片列時，從索引復原先前匯出過的 MOV；不要逐張查詢。
+  const knownVideos = new Map();
+  if (db && includeVideos) {
+    const rows = db.db.prepare(`SELECT source_path, filename, size FROM assets
+      WHERE source_id=? AND kind='video' AND source_path LIKE 'photos://%#video'`).iterate(sourceId);
+    for (const row of rows) knownVideos.set(row.source_path, row);
+  }
+  let skipped = 0;
+  for (const asset of list) {
+    if (!includeVideos && asset.kind === 'video') continue;
+    const item = descriptor(asset, source.label);
+    if (!includeVideos) item.skipCompanion = true;
+    entries.push({ item, file: asset.originalPath });
+    const known = knownVideos.get(item.path + '#video');
+    if (known && !asset.liveVideo && item.kind === 'photo') {
+      item.kind = 'live';
+      const video = syntheticVideo(item, known.filename, known.size);
+      item.companion = video;
+      entries.push({ item: video, file: null });
+    } else if (asset.liveVideo && includeVideos) {
+      const video = descriptor(asset.liveVideo, source.label, item.path);
+      video.archiveMeta = liveArchiveMeta(item);
+      item.companion = video;
+      entries.push({ item: video, file: asset.liveVideo.originalPath });
+    }
+  }
+  for (let i = 0; i < entries.length && !signal?.aborted; i += 64) {
+    const batch = entries.slice(i, i + 64);
+    const stats = await Promise.all(batch.map(({ file }) => file && fs.stat(file).catch(() => null)));
+    batch.forEach(({ item, file }, j) => {
+      const st = stats[j];
+      if (st?.isFile()) {
+        available.push({ ...item, filePath: file, size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+      } else if (downloadMissing) downloads.push(item);
+      else skipped++;
+    });
+    onEvent({ type: 'collecting', sourceId, done: i + batch.length, total: entries.length,
+      available: available.length, missing: downloads.length });
+  }
+  const missing = new Set(downloads.map(item => item.path));
+  for (const item of downloads) {
+    if (item.companion && !missing.has(item.companion.path)) delete item.companion;
+  }
+  onEvent({ type: 'library', sourceId, total: list.length, available: available.length, missing: downloads.length, skipped });
+  return { available, downloads };
+}
+
+async function assetFromDownload(item, filePath, stat) {
+  const st = stat || await fs.stat(filePath);
+  const { companion, skipCompanion, ...asset } = item;
+  return { ...asset, filePath, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+}
+
+async function checkSpace(dir, bytes) {
+  const { bavail, bsize } = await fs.statfs(dir);
+  if (bavail * bsize < Math.max(1, bytes)) throw Object.assign(new Error('暫存空間不足'), { code: 'ENOSPC' });
+}
+
+const remove = dir => fs.rm(dir, { recursive: true, force: true });
+const stem = name => path.parse(name).name.toLowerCase();
+
+// 同批匯出的兩個檔案可各自釋放，最後一筆再清除 sidecar 等剩餘檔。
+async function stagedAssets(dir, pairs) {
+  let remaining = pairs.length;
+  return Promise.all(pairs.map(async ([item, file]) => {
+    const asset = await assetFromDownload(item, file.path, file);
+    let released;
+    asset.release = () => released ||= fs.rm(file.path, { force: true }).then(() => {
+      if (--remaining === 0) return remove(dir);
+    });
+    return asset;
+  }));
+}
+
+/** 一次備份一個工作區；run 必須等待下載與複製兩條 lane 完成，下載並行數固定 1。 */
+async function withPhotosDownloads({ pictures, sourceId, includeVideos = true, donePaths = new Set(),
+  onEvent = () => {}, downloadErrors = new Map(), exec }, run) {
+  // SPEC:60：Photos 直接匯出到 Application Support 可能靜默失敗。
+  const root = path.join(pictures, '.photo-backup-staging');
+  await fs.mkdir(root, { recursive: true });
+  const work = await fs.mkdtemp(path.join(root, 'job-'));
+  const delivered = new Set();
+  async function downloadFn(item) {
+    if (item.filePath) return item;
+    if (delivered.has(item.path) || donePaths.has(item.path)) return [];
+    const uuid = item.uuid;
+    const emit = (type, details) => onEvent({ type, sourceId, uuid, ...details });
+    const fail = error => {
+      downloadErrors.set(error, (downloadErrors.get(error) || 0) + 1);
+      emit('download_error', { error });
+      return null;
+    };
+    let destDir;
+    let handedOff = false;
+    try {
+      const bytes = (item.size || 0) + (item.companion?.size || 0);
+      await checkSpace(work, bytes);
+      destDir = await fs.mkdtemp(path.join(work, 'export-'));
+      const res = await exportWithRetry({ uuid, destDir, exec, allFiles: true,
+        onRetry: async ({ attempt, of, error }) => {
+          emit('download_retry', { attempt, of, error });
+          await remove(destDir);
+        },
+      });
+      if (!res.ok && /\bENOSPC\b/.test(res.error)) throw Object.assign(new Error(res.error), { code: 'ENOSPC' });
+      if (!res.ok) return fail(res.error || 'unknown');
+      const candidates = res.files.filter(f => VIDEO_EXT.has(path.extname(f.name).toLowerCase()) === (item.kind === 'video'));
+      const primary = candidates.find(f => f.name.toLowerCase() === item.filename.toLowerCase()) ||
+        (!item.synthetic && candidates.length === 1 ? candidates[0] : null);
+      if (!primary) return fail('exported-file-mismatch');
+      const pairs = [[item, primary]];
+      const videoPath = item.path + '#video';
+      const mov = res.files.find(f => /\.mov$/i.test(f.name) && stem(f.name) === stem(primary.name) &&
+        (!item.companion || stem(f.name) === stem(item.companion.filename)));
+      if (includeVideos && !item.skipCompanion && mov && /\.(heic|jpe?g)$/i.test(primary.name) &&
+          // 無獨立影片列時，照片是唯一補回 MOV 的機會，不能採用換碟前的快照。
+          (!item.companion || item.companion.synthetic || !donePaths.has(videoPath)) && !delivered.has(videoPath) &&
+          (item.kind !== 'live' || item.companion)) {
+        // 沒有獨立影片列時，只有同次匯出的同名 MOV 能建立新身分。
+        const video = item.companion || syntheticVideo(item, mov.name, mov.size);
+        pairs[0][0] = { ...item, kind: 'live' };
+        pairs.push([video, mov]);
+      }
+      const assets = await stagedAssets(destDir, pairs);
+      for (const asset of assets) {
+        emit('download', { uuid: asset.uuid, file: asset.filePath });
+        delivered.add(asset.path);
+      }
+      handedOff = true;
+      return assets.length === 1 ? assets[0] : assets;
+    } catch (err) {
+      fail(err.code || err.message);
+      if (err.code === 'ENOSPC') throw err;
+      return null;
+    } finally {
+      if (destDir && !handedOff) await remove(destDir);
+    }
+  }
+  try {
+    return await run(downloadFn);
+  } finally {
+    await remove(work);
+  }
+}
+
+module.exports = { collectPhotosInput, assetFromDownload, withPhotosDownloads };

@@ -41,6 +41,146 @@ function assetOf(filePath, name, date) {
   };
 }
 
+test('同路徑等大更新與切換目標都必須重做，切回可續用', async (t) => {
+  const ctx = await setupBase();
+  t.after(async () => { ctx.db.close(); await cleanup(ctx.base); });
+  const file = path.join(ctx.src, 'same.jpg');
+  const asset = { ...assetOf(file, 'same.jpg'), size: 3, mtimeMs: 1 };
+  const opts = { db: ctx.db, source: ctx.source, assets: [asset], root: ctx.dest, onlyPending: true };
+  await fsp.writeFile(file, 'abc');
+  await runBackupLanes(opts);
+  await fsp.writeFile(file, 'xyz');
+  asset.mtimeMs++;
+  assert.equal((await runBackupLanes(opts)).copied, 1);
+  const row = ctx.db.findBySourcePath(ctx.source.id, file);
+  assert.equal(await fsp.readFile(row.dest_path, 'utf8'), 'xyz');
+  assert.equal((await runBackupLanes({ ...opts, root: ctx.stage })).copied, 1);
+  assert.equal((await runBackupLanes(opts)).total, 0);
+});
+
+test('等碟時保留已知 UUID，實際換碟時補回同路徑缺圖', async (t) => {
+  const ctx = await setupBase();
+  t.after(async () => { ctx.db.close(); await cleanup(ctx.base); });
+  const file = path.join(ctx.src, 'image.jpg');
+  await fsp.writeFile(file, 'img');
+  const item = { path: 'photos://ID', filename: 'image.jpg', size: 3 };
+  let uuid = 'a';
+  let called = 0;
+  const opts = {
+    db: ctx.db, source: ctx.source, root: ctx.dest, onlyPending: true, pollMs: 1,
+    downloads: [item], downloadFn: async () => { called++; return { ...item, filePath: file }; },
+    ensureTarget: async () => ({ ok: true, info: { uuid } }),
+  };
+  assert.equal((await runBackupLanes(opts)).copied, 1);
+  assert.equal((await runBackupLanes(opts)).total, 0);
+  assert.equal(called, 1);
+  // 模擬同一掛載位置接上空白的新碟。
+  await fsp.unlink(ctx.db.findBySourcePath(ctx.source.id, item.path).dest_path);
+  uuid = 'b';
+  assert.equal((await runBackupLanes(opts)).copied, 1);
+  assert.equal(called, 2);
+});
+
+test('多組件與已涵蓋回傳值：每筆釋放一次，掃描錯誤入歷史且進度不滿格', async (t) => {
+  const ctx = await setupBase();
+  t.after(async () => { ctx.db.close(); await cleanup(ctx.base); });
+  const released = [], progress = [];
+  const files = await Promise.all(['a.jpg', 'a.mov'].map(async name => {
+    const file = path.join(ctx.stage, name);
+    await fsp.writeFile(file, name);
+    return { ...assetOf(file, name), size: name.length, release: async () => released.push(name) };
+  }));
+  const summary = await runBackupLanes({
+    db: ctx.db, source: ctx.source, root: ctx.dest, queueLimit: 1, pollMs: 1,
+    ensureTarget: async () => ({ ok: true }), scanErrors: [{ path: '/bad' }],
+    downloads: files, downloadFn: async item => item === files[0] ? files : [],
+    onEvent: e => { if (e.type === 'progress') progress.push(e); },
+  });
+  assert.equal(summary.total, 3);
+  assert.equal(summary.copied, 2);
+  assert.equal(summary.downloadFailed, 0);
+  assert.equal(summary.scanErrors, 1);
+  assert.equal(ctx.db.listRuns()[0].failed, 1);
+  assert.deepEqual(released, ['a.jpg', 'a.mov']);
+  assert.ok(progress.every(e => e.copy.done < e.copy.total));
+});
+
+test('等碟丟錯會等待下載退出並釋放整批，不再開新下載', async (t) => {
+  const ctx = await setupBase();
+  t.after(async () => { ctx.db.close(); await cleanup(ctx.base); });
+  let started = 0, released = 0;
+  await assert.rejects(runBackupLanes({
+    db: ctx.db, source: ctx.source, root: ctx.dest, downloads: [{}, {}, {}],
+    ensureTarget: async () => { throw new Error('offline'); },
+    downloadFn: async () => {
+      started++;
+      await sleep(10);
+      return [1, 2].map(() => ({ release: async () => { await sleep(5); released++; } }));
+    },
+  }), /offline/);
+  assert.equal(started, 1);
+  assert.equal(released, 2);
+  assert.ok(ctx.db.listRuns()[0].finished_at);
+});
+
+test('複製 ENOSPC 中斷並釋放待處理檔案', async (t) => {
+  const ctx = await setupBase();
+  t.after(async () => { ctx.db.close(); await cleanup(ctx.base); });
+  const fsutil = require('../core/fsutil');
+  t.mock.method(fsutil, 'copyFileAtomic', async () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); });
+  const file = path.join(ctx.src, 'x.jpg');
+  await fsp.writeFile(file, 'x');
+  let released = 0;
+  const assets = ['x.jpg', 'y.jpg'].map(name => ({ ...assetOf(file, name), size: 1, release: () => released++ }));
+  const progress = [];
+  const result = await runBackupLanes({
+    onEvent: e => { if (e.type === 'progress') progress.push(e); },
+    db: ctx.db, source: ctx.source, root: ctx.dest, assets, ensureTarget: async () => ({ ok: true }),
+  });
+  assert.equal(result.interrupted, true);
+  assert.equal(result.failed, 1);
+  assert.equal(released, 2);
+  assert.equal(progress.at(-1).copy.done, 1);
+  assert.equal(ctx.db.listFailed(ctx.source.id).length, 1);
+  assert.equal(ctx.db.listRuns()[0].note, 'interrupted');
+});
+
+test('下載 ENOSPC 中斷、寫入 failed，下次只重試未完成的版本', async (t) => {
+  const ctx = await setupBase();
+  t.after(async () => { ctx.db.close(); await cleanup(ctx.base); });
+  const item = { path: 'photos://ONE', filename: 'one.jpg', size: 1 };
+  const opts = {
+    db: ctx.db, source: ctx.source, root: ctx.dest, onlyPending: true, pollMs: 1,
+    ensureTarget: async () => ({ ok: true }), downloads: [item],
+  };
+  const failed = await runBackupLanes({ ...opts, downloadFn: async () => {
+    throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+  } });
+  assert.equal(failed.interrupted, true);
+  assert.equal(ctx.db.findBySourcePath(ctx.source.id, item.path).backup_status, 'failed');
+  const filePath = path.join(ctx.src, item.filename);
+  await fsp.writeFile(filePath, 'x');
+  const retry = () => runBackupLanes({ ...opts, downloadFn: async () => ({ ...item, filePath }) });
+  assert.equal((await retry()).copied, 1);
+  assert.equal((await retry()).total, 0);
+});
+
+test('等碟期間取消，即使磁碟回報就緒也不複製，已下載檔案會釋放', async (t) => {
+  const ctx = await setupBase();
+  t.after(async () => { ctx.db.close(); await cleanup(ctx.base); });
+  const controller = new AbortController();
+  let released = 0;
+  const result = await runBackupLanes({
+    db: ctx.db, source: ctx.source, root: ctx.dest, downloads: [{}], signal: controller.signal,
+    downloadFn: async () => ({ release: () => released++ }),
+    ensureTarget: async () => { controller.abort(); return { ok: true }; },
+  });
+  assert.equal(result.interrupted, true);
+  assert.equal(result.copied, 0);
+  assert.equal(released, 1);
+  assert.equal(ctx.db.listRuns()[0].note, 'interrupted');
+});
+
 test('雙軌：既有照片備份與缺圖下載同時進行（複製不必等下載全部完成）', async () => {
   const ctx = await setupBase();
   try {
@@ -169,6 +309,9 @@ test('雙軌：下載失敗不影響其他資產，並計入 downloadFailed', as
     assert.equal(summary.downloaded, 0);
     assert.equal(summary.downloadFailed, 2);
     assert.equal(summary.failed, 0);
+    assert.equal(summary.totalFailed, 2);
+    assert.equal(ctx.db.listRuns()[0].failed, 2);
+    assert.equal(ctx.db.findBySourcePath(ctx.source.id, 'photos://BAD').backup_status, 'failed');
   } finally {
     ctx.db.close();
     await cleanup(ctx.base);
@@ -436,6 +579,8 @@ test('雙軌：目標一直不就緒時回報 target_error（下載不會無限�
         }),
       (err) => err.code === 'not_mounted',
     );
+    assert.ok(ctx.db.listRuns()[0].finished_at);
+    assert.equal(ctx.db.listRuns()[0].note, 'interrupted');
   } finally {
     ctx.db.close();
     await cleanup(ctx.base);

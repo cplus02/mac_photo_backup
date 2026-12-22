@@ -10,7 +10,7 @@ const { execFile } = require('node:child_process');
 const DEFAULT_TIMEOUT_MS = 60000;
 const CHECK_TIMEOUT_MS = 20000;
 const MAX_BUFFER = 8 * 1024 * 1024;
-const VIDEO_EXT = new Set(['.mov', '.mp4', '.m4v']);
+const { VIDEO_EXT, isSupported } = require('./kind');
 const AUTOMATION_DENIED_RE = /not authorized to send apple events|errAEEventNotPermitted|-1743/i;
 const APP_MISSING_RE = /application isn't running|-600|can't get application|Can.t get application|-10814/i;
 
@@ -95,38 +95,39 @@ async function listDir(dir) {
   }
 }
 
-/** 匯出後出現的新檔中挑一個：非影片優先（Live Photo 會匯出照片 + MOV），再取最大。 */
-async function pickExportedFile(dir, beforeNames) {
+/** 匯出後出現的新檔中排序：非影片優先（Live Photo 會匯出照片 + MOV），再取最大。 */
+async function exportedFiles(dir, beforeNames, mediaOnly) {
   const before = new Set(beforeNames);
-  const fresh = (await listDir(dir)).filter((name) => !before.has(name) && !name.startsWith('.'));
-  if (fresh.length === 0) return null;
+  const fresh = (await listDir(dir)).filter((name) => !before.has(name) && !name.startsWith('.') && (!mediaOnly || isSupported(name)));
+
   const described = [];
   for (const name of fresh) {
     const full = path.join(dir, name);
     try {
-      const st = await fsp.stat(full);
+      const st = await fsp.lstat(full);
       if (!st.isFile()) continue;
-      described.push({ name, full, size: st.size, video: VIDEO_EXT.has(path.extname(name).toLowerCase()) });
+      described.push({ name, full, size: st.size, mtimeMs: Math.round(st.mtimeMs), video: VIDEO_EXT.has(path.extname(name).toLowerCase()) });
     } catch {
       /* 匯出中途消失，忽略 */
     }
   }
-  if (described.length === 0) return null;
+
   described.sort((l, r) => {
     if (l.video !== r.video) return l.video ? 1 : -1;
     return r.size - l.size;
   });
-  return described[0];
+  return described;
 }
 
 /**
  * 匯出單張原圖（失敗/逾時不丟例外，回傳 error 字串）。
- * @param {{uuid:string, destDir:string, timeoutMs?:number, exec?:Function}} options
+ * @param {{uuid:string, destDir:string, timeoutMs?:number, exec?:Function, allFiles?:boolean}} options
+ *   allFiles=true 時成功結果另含 files: [{ name, path, size, mtimeMs }]（name 為改名前檔名）。
  *   exec 可注入替換 osascript 執行器（測試用），簽名同 runOsaScript。
  * @returns {Promise<{ok:boolean, path:string|null, size:number|null, error:string|null}>}
  */
-async function exportOriginal({ uuid, destDir, timeoutMs = DEFAULT_TIMEOUT_MS, exec } = {}) {
-  if (!uuid || typeof uuid !== 'string') throw new TypeError('exportOriginal: uuid 必須是字串');
+async function exportOriginal({ uuid, destDir, timeoutMs = DEFAULT_TIMEOUT_MS, exec, allFiles = false } = {}) {
+  if (!uuid || typeof uuid !== 'string' || path.basename(uuid) !== uuid || uuid === '..' || uuid === '.') throw new TypeError('exportOriginal: uuid 必須是字串');
   if (!destDir) throw new TypeError('exportOriginal: destDir 必須是路徑');
   const run = typeof exec === 'function' ? exec : runOsaScript;
   const target = path.resolve(String(destDir));
@@ -141,7 +142,8 @@ async function exportOriginal({ uuid, destDir, timeoutMs = DEFAULT_TIMEOUT_MS, e
     return { ok: false, path: null, size: null, error: errorCode(error) };
   }
 
-  const exported = await pickExportedFile(target, before);
+  const files = await exportedFiles(target, before, allFiles);
+  const [exported] = files;
   if (!exported) {
     return { ok: false, path: null, size: null, error: 'exported-file-not-found' };
   }
@@ -152,8 +154,13 @@ async function exportOriginal({ uuid, destDir, timeoutMs = DEFAULT_TIMEOUT_MS, e
     await fsp.rm(finalPath, { force: true }).catch(() => {});
     await fsp.rename(exported.full, finalPath);
   }
-  const stat = await fsp.stat(finalPath);
-  return { ok: true, path: finalPath, size: stat.size, error: null };
+  const result = { ok: true, path: finalPath, size: exported.size, error: null };
+  // 舊呼叫端仍只看主檔；新流程需要改名前的原檔名來驗證配對。
+  if (allFiles) {
+    exported.full = finalPath;
+    result.files = files.map(({ name, full, size, mtimeMs }) => ({ name, path: full, size, mtimeMs }));
+  }
+  return result;
 }
 
 // 逾時逐次加長：iCloud 大檔第一次常常撞 60 秒上限，但 Photos 會繼續在背景下載，
@@ -164,7 +171,7 @@ const RETRYABLE_ERRORS = new Set(['timeout', 'exported-file-not-found']);
 /**
  * 匯出原圖並在可重試的錯誤上退避重試（逾時／匯出後沒有檔案）。
  * @param {{uuid:string, destDir:string, timeouts?:number[], retryDelayMs?:number,
- *   exec?:Function, sleep?:Function, onRetry?:Function}} [options]
+ *   allFiles?:boolean, exec?:Function, sleep?:Function, onRetry?:Function}} [options]
  * @returns {Promise<{ok:boolean, path:string|null, size:number|null, error:string|null, attempts:number}>}
  */
 async function exportWithRetry(options = {}) {
@@ -174,13 +181,14 @@ async function exportWithRetry(options = {}) {
     timeouts = RETRY_TIMEOUTS_MS,
     retryDelayMs = 5000,
     exec,
+    allFiles,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     onRetry,
   } = options;
   const ladder = Array.isArray(timeouts) && timeouts.length ? timeouts : RETRY_TIMEOUTS_MS;
   let result = null;
   for (let i = 0; i < ladder.length; i += 1) {
-    result = await exportOriginal({ uuid, destDir, timeoutMs: ladder[i], exec });
+    result = await exportOriginal({ uuid, destDir, timeoutMs: ladder[i], exec, allFiles });
     if (result.ok) return { ...result, attempts: i + 1 };
     if (!RETRYABLE_ERRORS.has(result.error)) return { ...result, attempts: i + 1 };
     if (i === ladder.length - 1) break;

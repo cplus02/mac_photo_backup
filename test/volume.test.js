@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fsp = require('node:fs/promises');
-const os = require('node:os');
+const { makeTempDir, cleanup } = require('./helpers/tmpdir');
 const path = require('node:path');
 const { waitForTarget, checkTarget } = require('../core/volume');
 
@@ -65,7 +65,7 @@ test('waitForTarget：abort 後立刻停止等待', async () => {
 });
 
 test('checkTarget：目標子目錄不存在時會自動建立（卷宗已掛載）', async () => {
-  const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'pb-target-'));
+  const base = await makeTempDir('pb-target-');
   try {
     const deep = path.join(base, '外接碟', 'photo_backup', '2026');
     const res = await checkTarget(deep, null);
@@ -74,7 +74,7 @@ test('checkTarget：目標子目錄不存在時會自動建立（卷宗已掛載
     const st = await fsp.stat(deep);
     assert.equal(st.isDirectory(), true);
   } finally {
-    await fsp.rm(base, { recursive: true, force: true });
+    await cleanup(base);
   }
 });
 
@@ -87,7 +87,7 @@ test('checkTarget：/Volumes/<碟> 不存在時判定未連接，且不會建立
 });
 
 test('checkTarget：卷宗 UUID 不同時擋下，也不在錯的碟上建目錄', async () => {
-  const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'pb-uuid-'));
+  const base = await makeTempDir('pb-uuid-');
   try {
     const deep = path.join(base, '目標');
     const res = await checkTarget(deep, '00000000-0000-0000-0000-000000000000');
@@ -95,6 +95,6 @@ test('checkTarget：卷宗 UUID 不同時擋下，也不在錯的碟上建目錄
     assert.equal(res.reason, 'uuid_mismatch');
     await assert.rejects(() => fsp.stat(deep));
   } finally {
-    await fsp.rm(base, { recursive: true, force: true });
+    await cleanup(base);
   }
 });

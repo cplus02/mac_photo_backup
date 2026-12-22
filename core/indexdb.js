@@ -4,7 +4,7 @@
 const path = require('node:path');
 const fsp = require('node:fs/promises');
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 /** 舊資料庫（v1 → v2）新增的欄位；每個都獨立 try 以便重複執行。 */
 const MIGRATION_2_TO_3 = ["ALTER TABLE sources ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0"];
@@ -119,11 +119,13 @@ function migrate(db) {
   const existing = tableExists(db, 'assets');
   db.exec(SCHEMA);
   if (!existing) {
+    installCopies(db);
     db.exec(SCHEMA_INDEXES);
     db.exec('PRAGMA user_version = ' + SCHEMA_VERSION);
     return { from: 0, to: SCHEMA_VERSION, migrated: false };
   }
   const from = schemaVersion(db) || 1;
+  if (from > SCHEMA_VERSION) throw new Error('不支援的索引版本');
   let version = from;
   if (version < 2) {
     for (const sql of MIGRATION_1_TO_2) {
@@ -156,24 +158,137 @@ function migrate(db) {
     }
     version = 4;
   }
+  if (version < 5) {
+    installCopies(db);
+    version = 5;
+  }
   db.exec(SCHEMA_INDEXES);
+  migrateRebuildSources(db);
   if (version !== schemaVersion(db)) db.exec('PRAGMA user_version = ' + version);
   return { from: from, to: version, migrated: version > from };
 }
+
+// sources.path 唯一；使用非檔案路徑的內部識別，讓同路徑的真實來源可獨立存在。
+const rebuildKey = root => `__rebuild__:${path.resolve(root)}`;
+
+function migrateRebuildSources(db) {
+  // 舊版沒有專屬標記。只認領未使用過的一般來源，且每筆資產都必須有自指備份。
+  // 目標切換後 assets.dest_path 可能是 NULL，必須看各目標的實際紀錄。
+  const rows = db.prepare(`SELECT id, path FROM sources s
+    WHERE kind='folder' AND label='備份目標（重建）' AND hidden=0 AND temporary=0
+      AND last_scanned_at IS NULL AND NOT EXISTS (SELECT 1 FROM runs WHERE source_id=s.id)
+      AND EXISTS (SELECT 1 FROM assets WHERE source_id=s.id)
+      AND NOT EXISTS (
+        SELECT 1 FROM assets a LEFT JOIN asset_copies c ON c.asset_id=a.id AND c.source_version=a.source_version
+        WHERE a.source_id=s.id AND (c.dest_path IS NOT a.source_path OR c.backup_status IS NOT 'done'
+          OR instr(a.source_path, rtrim(s.path, '/') || '/')<>1 OR (c.root<>'' AND c.root<>rtrim(s.path, '/')))
+      )`).all();
+  for (const row of rows) {
+    if (!path.isAbsolute(row.path)) continue;
+    db.prepare(`UPDATE OR IGNORE sources SET kind='rebuild', hidden=2, enabled=0, path=? WHERE id=?`)
+      .run(rebuildKey(row.path), row.id);
+  }
+}
+
+// assets 是目前目標的相容投影。空 root 只用來保留尚未認領的舊紀錄。
+function installCopies(db) {
+  if (tableExists(db, 'asset_copies')) return;
+  db.exec(`
+    ALTER TABLE assets ADD COLUMN source_version INTEGER NOT NULL DEFAULT 1;
+    CREATE TABLE active_target (singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL, uuid TEXT NOT NULL);
+    INSERT INTO active_target VALUES (1, '', '');
+    CREATE TABLE asset_copies (
+      asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+      source_version INTEGER NOT NULL, root TEXT NOT NULL, uuid TEXT NOT NULL,
+      size INTEGER, mtime INTEGER, sha256 TEXT, dest_path TEXT, dest_volume_uuid TEXT,
+      backup_status TEXT NOT NULL, missing_at TEXT,
+      PRIMARY KEY(asset_id, source_version, root, uuid)
+    ) WITHOUT ROWID;
+    INSERT INTO asset_copies SELECT id, source_version, '', '', size, mtime, sha256,
+      dest_path, dest_volume_uuid, backup_status, missing_at FROM assets
+      WHERE dest_path IS NOT NULL OR backup_status <> 'pending' OR missing_at IS NOT NULL;
+  `);
+}
+
+// 只在本連線安裝，不將執行碼寫進可匯入／匯出的索引。
+function installCopyTriggers(db) {
+  // 與既有寫入同一交易；切換投影時暫移 active_target，避免回寫到舊目標。
+  for (const [name, event] of [
+    ['insert', 'INSERT'],
+    ['update', 'UPDATE OF source_version, sha256, dest_path, dest_volume_uuid, backup_status, missing_at'],
+  ]) {
+    db.exec(`CREATE TEMP TRIGGER copy_${name} AFTER ${event} ON assets BEGIN
+      SELECT RAISE(ABORT, 'backup target mismatch') FROM active_target
+        WHERE root <> '' AND NEW.backup_status='done' AND (
+          NEW.dest_path IS NULL OR instr(NEW.dest_path, rtrim(root, '/') || '/') <> 1
+          OR instr(NEW.dest_path, '/../') > 0 OR NEW.dest_path LIKE '%/..'
+          OR (uuid <> '' AND NEW.dest_volume_uuid IS NOT NULL AND NEW.dest_volume_uuid <> uuid)
+        );
+      INSERT INTO asset_copies
+        SELECT NEW.id, NEW.source_version, root, uuid, NEW.size, NEW.mtime, NEW.sha256,
+          NEW.dest_path, NEW.dest_volume_uuid, NEW.backup_status, NEW.missing_at FROM active_target
+        WHERE NEW.dest_path IS NOT NULL OR NEW.backup_status <> 'pending' OR NEW.missing_at IS NOT NULL
+          OR EXISTS (SELECT 1 FROM asset_copies c WHERE c.asset_id=NEW.id AND c.source_version=NEW.source_version
+                     AND c.root=active_target.root AND c.uuid=active_target.uuid)
+        ON CONFLICT DO UPDATE SET size=excluded.size, mtime=excluded.mtime, sha256=excluded.sha256,
+          dest_path=excluded.dest_path, dest_volume_uuid=excluded.dest_volume_uuid,
+          backup_status=excluded.backup_status, missing_at=excluded.missing_at;
+    END`);
+  }
+}
+
+function transaction(db, action) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = action();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 
 function openIndex(dbPath) {
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
-  const migration = migrate(db);
+  let migration;
+  try {
+    migration = transaction(db, () => migrate(db));
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   const index = new Index(db);
   index.migration = migration;
   index.version = migration.to;
   return index;
 }
 
+// Photos 的匯出暫存檔時間不代表原始版本；缺圖時 0 表示大小未知。
+function sourceVersion(asset) {
+  const photos = (asset.source_path ?? asset.path)?.startsWith('photos://');
+  return {
+    size: photos && !asset.size ? null : asset.size ?? null,
+    mtime: photos ? null : asset.mtimeMs ?? asset.mtime ?? null,
+  };
+}
+
+const VERSION_CHANGED = `((excluded.size IS NOT NULL AND excluded.size IS NOT assets.size)
+  OR (excluded.mtime IS NOT NULL AND excluded.mtime IS NOT assets.mtime))`;
+const VERSION_FIELDS = `source_version = assets.source_version + ${VERSION_CHANGED},
+  sha256 = COALESCE(excluded.sha256, CASE WHEN NOT ${VERSION_CHANGED} THEN assets.sha256 END),
+  phash = COALESCE(excluded.phash, CASE WHEN NOT ${VERSION_CHANGED} THEN assets.phash END),
+  phash2 = CASE WHEN NOT ${VERSION_CHANGED} THEN assets.phash2 END,
+  dest_path = COALESCE(excluded.dest_path, CASE WHEN NOT ${VERSION_CHANGED} THEN assets.dest_path END),
+  dest_volume_uuid = COALESCE(excluded.dest_volume_uuid, CASE WHEN NOT ${VERSION_CHANGED} THEN assets.dest_volume_uuid END)`;
+
 class Index {
   constructor(db) {
+    db.exec('PRAGMA foreign_keys = ON');
+    installCopyTriggers(db);
     this.db = db;
   }
 
@@ -183,6 +298,7 @@ class Index {
 
   // ---- sources ----
   upsertSource({ kind, path: sourcePath, label = null, temporary = false }) {
+    if (kind === 'rebuild') return this.getOrCreateRebuildSource(sourcePath);
     const stmt = this.db.prepare(
       `INSERT INTO sources (kind, path, label, temporary) VALUES (?, ?, ?, ?)
        ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, label = excluded.label,
@@ -224,7 +340,7 @@ class Index {
   }
 
   listSources() {
-    // hidden 是「單次備份」用的內部來源，不列在來源清單
+    // hidden=1 是單次備份，2 是重建索引；兩者都不是一般備份來源。
     return this.db.prepare('SELECT * FROM sources WHERE hidden = 0 ORDER BY id').all();
   }
 
@@ -239,6 +355,18 @@ class Index {
     return this.db
       .prepare('INSERT INTO sources (kind, path, label, temporary, hidden) VALUES (?, ?, ?, 0, 1) RETURNING *')
       .get(kind, '__oneshot__', label);
+  }
+
+  findRebuildSource(root) {
+    return this.db.prepare(`SELECT * FROM sources WHERE path=? AND kind='rebuild' AND hidden=2`)
+      .get(rebuildKey(root));
+  }
+
+  getOrCreateRebuildSource(root) {
+    const existing = this.findRebuildSource(root);
+    if (existing) return existing;
+    return this.db.prepare(`INSERT INTO sources (kind, path, label, enabled, hidden)
+      VALUES ('rebuild', ?, '備份目標（重建）', 0, 2) RETURNING *`).get(rebuildKey(root));
   }
 
   getSource(id) {
@@ -258,8 +386,46 @@ class Index {
     this.db.prepare('DELETE FROM sources WHERE id = ?').run(id);
   }
 
+  activateTarget(root, uuid) {
+    if (!root || !path.isAbsolute(root)) throw new TypeError('需要絕對目標路徑');
+    root = path.resolve(root);
+    uuid = uuid || '';
+    const db = this.db;
+    return transaction(db, () => {
+      const previous = db.prepare('SELECT root, uuid FROM active_target').get();
+      if (previous.root === root && previous.uuid === uuid) return false;
+      // 舊版沒有根目錄，必須同時有卷宗證據與完整路徑邊界，且只能認領一次。
+      if (uuid) {
+        const prefix = root === '/' ? root : root + '/';
+        db.prepare(`UPDATE asset_copies SET root=?, uuid=? WHERE root='' AND dest_volume_uuid=?
+          AND substr(dest_path,1,length(?))=? AND instr(dest_path, '/../')=0 AND dest_path NOT LIKE '%/..'`)
+          .run(root, uuid, uuid, prefix, prefix);
+      }
+      db.exec('DELETE FROM active_target');
+      db.prepare(`UPDATE assets SET (dest_path, dest_volume_uuid, backup_status, missing_at) = (
+        SELECT c.dest_path, c.dest_volume_uuid, COALESCE(c.backup_status,'pending'), c.missing_at
+        FROM (SELECT 1) LEFT JOIN asset_copies c ON c.asset_id=assets.id AND c.source_version=assets.source_version
+          AND c.root=? AND c.uuid=?
+      )`).run(root, uuid);
+      db.prepare('INSERT INTO active_target VALUES (1, ?, ?)').run(root, uuid);
+      return true;
+    });
+  }
+
+  doneSourceVersions(sourceId) {
+    const rows = this.db.prepare(`SELECT source_path, size, mtime FROM assets
+      WHERE source_id=? AND backup_status='done' AND dest_path IS NOT NULL`).all(sourceId);
+    return new Map(rows.map(({ source_path, size, mtime }) => [source_path, { size, mtime }]));
+  }
+
+  isDoneVersion(row, asset) {
+    const { size, mtime } = sourceVersion(asset);
+    return !!row && (size == null || row.size === size) && (mtime == null || row.mtime === mtime);
+  }
+
   // ---- assets ----
   upsertAsset(asset) {
+    const { size, mtime } = sourceVersion(asset);
     const stmt = this.db.prepare(
       `INSERT INTO assets (source_id, source_path, filename, size, mtime, sha256, phash, width, height,
          captured_at, date_source, camera_make, camera_model, kind, dest_path, dest_volume_uuid,
@@ -267,10 +433,9 @@ class Index {
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(source_id, source_path) DO UPDATE SET
          filename = excluded.filename,
-         size = excluded.size,
-         mtime = excluded.mtime,
-         sha256 = COALESCE(excluded.sha256, assets.sha256),
-         phash = COALESCE(excluded.phash, assets.phash),
+         size = COALESCE(excluded.size, assets.size),
+         mtime = COALESCE(excluded.mtime, assets.mtime),
+         ${VERSION_FIELDS},
          width = excluded.width,
          height = excluded.height,
          captured_at = excluded.captured_at,
@@ -278,10 +443,9 @@ class Index {
          camera_make = excluded.camera_make,
          camera_model = excluded.camera_model,
          kind = excluded.kind,
-         dest_path = COALESCE(excluded.dest_path, assets.dest_path),
-         dest_volume_uuid = COALESCE(excluded.dest_volume_uuid, assets.dest_volume_uuid),
          backup_status = excluded.backup_status,
-         favorite = excluded.favorite,
+         missing_at = CASE WHEN excluded.backup_status <> 'done' AND NOT ${VERSION_CHANGED} THEN assets.missing_at END,
+         favorite = MAX(assets.favorite, excluded.favorite),
          updated_at = excluded.updated_at
        RETURNING *`,
     );
@@ -289,8 +453,8 @@ class Index {
       asset.source_id,
       asset.source_path,
       asset.filename,
-      asset.size ?? null,
-      asset.mtime ?? null,
+      size,
+      mtime,
       asset.sha256 ?? null,
       asset.phash ?? null,
       asset.width ?? null,
@@ -309,18 +473,22 @@ class Index {
   }
 
   /**
-   * 掃描時「登記」資產：已存在就只更新檔案資訊，不覆蓋 backup_status / dest_path。
+   * 掃描同一版本只更新檔案資訊；新版本保留收藏與舊副本，重新待備份。
    * 用途：新加入來源後先把照片列進 index（狀態 pending），瀏覽頁才看得到。
    */
   registerAsset(asset) {
+    const { size, mtime } = sourceVersion(asset);
     const stmt = this.db.prepare(
       `INSERT INTO assets (source_id, source_path, filename, size, mtime, width, height,
          captured_at, date_source, camera_make, camera_model, kind, linked_to, backup_status, favorite, updated_at)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,'pending',0,?)
        ON CONFLICT(source_id, source_path) DO UPDATE SET
          filename = excluded.filename,
-         size = excluded.size,
-         mtime = excluded.mtime,
+         size = COALESCE(excluded.size, assets.size),
+         mtime = COALESCE(excluded.mtime, assets.mtime),
+         ${VERSION_FIELDS},
+         backup_status = CASE WHEN ${VERSION_CHANGED} THEN 'pending' ELSE assets.backup_status END,
+         missing_at = CASE WHEN NOT ${VERSION_CHANGED} THEN assets.missing_at END,
          width = excluded.width,
          height = excluded.height,
          captured_at = excluded.captured_at,
@@ -335,8 +503,8 @@ class Index {
       asset.source_id,
       asset.source_path,
       asset.filename,
-      asset.size ?? null,
-      asset.mtime ?? null,
+      size,
+      mtime,
       asset.width ?? null,
       asset.height ?? null,
       asset.captured_at ?? null,
@@ -743,10 +911,10 @@ class Index {
     return info.id;
   }
 
-  finishRun(id, { copied = 0, skipped = 0, failed = 0, note = null } = {}) {
+  finishRun(id, { total = null, copied = 0, skipped = 0, failed = 0, note = null } = {}) {
     this.db
-      .prepare('UPDATE runs SET finished_at = ?, copied = ?, skipped = ?, failed = ?, note = ? WHERE id = ?')
-      .run(nowIso(), copied, skipped, failed, note, id);
+      .prepare('UPDATE runs SET total = COALESCE(?, total), finished_at = ?, copied = ?, skipped = ?, failed = ?, note = ? WHERE id = ?')
+      .run(total, nowIso(), copied, skipped, failed, note, id);
   }
 
   listRuns(limit = 50) {

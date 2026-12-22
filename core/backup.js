@@ -30,7 +30,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {object} opts.source index 內的 source 列
  * @param {Array} [opts.assets] 已可用的資產（本機原圖 / 資料夾掃描結果）
  * @param {Array} [opts.downloads] 需要先下載的項目（交給 downloadFn）
- * @param {(item:object)=>Promise<object|null>} [opts.downloadFn] 下載單項，成功回傳可備份資產（欄位同 assets）
+ * @param {(item:object)=>Promise<object|object[]|null>} [opts.downloadFn] [] 表示組件已涵蓋，null 表示失敗
+ * @param {Array} [opts.scanErrors] 掃描失敗項目
  * @param {number} [opts.downloadConcurrency] 同時下載數（AppleScript 建議 1）
  * @param {number} [opts.queueLimit] 待複製佇列上限（背壓，避免一次下載爆量）
  * @param {number} [opts.pollMs] 佇列輪詢間隔
@@ -51,56 +52,42 @@ async function runBackupLanes(opts) {
   } = opts;
   const template = normalizeTemplate(opts.template);
 
-  // 只處理「還沒備份」的項目：已備份檔案的巡檢交給「驗證備份」，
-  // 不在每次備份時把上萬筆已完成的逐一 stat 確認（那是重掃，不是備份）。
-  const collected = [...(opts.assets || []), ...(opts.downloads || [])];
-  const donePaths =
-    opts.onlyPending && db && typeof db.doneSourcePaths === 'function' ? db.doneSourcePaths(source.id) : null;
-  const keepPending = (list) => (donePaths ? list.filter((a) => !donePaths.has(a.path)) : list);
-  const assets = keepPending(opts.assets || []);
-  const downloads = keepPending(opts.downloads || []);
-  if (donePaths) {
-    const pending = assets.length + downloads.length;
-    emit(onEvent, {
-      type: 'pending_only',
-      total: collected.length,
-      pending,
-      skipped: collected.length - pending,
-    });
-  }
-
-  // ensureTarget：由呼叫端提供（可先等外接碟上線）。有提供時「下載 lane 立刻開跑，複製 lane 才等碟」。
   const lazyTarget = typeof opts.ensureTarget === 'function';
-  let target = lazyTarget ? null : await volume.checkTarget(root, expectedVolumeUuid);
-  if (!lazyTarget && !target.ok) {
-    emit(onEvent, { type: 'target_error', reason: target.reason, target });
-    throw new BackupError(target.reason, `備份目標無法使用：${target.reason}`, target);
-  }
-
-  const totalCopy = assets.length + downloads.length;
-  const totalDownload = downloads.length;
-  const totalBytes =
-    assets.reduce((sum, a) => sum + (a.size || 0), 0) + downloads.reduce((sum, d) => sum + (d.size || 0), 0);
-  const checkSpace = (resolved) => {
-    if (resolved && resolved.freeBytes !== null && resolved.freeBytes !== undefined && resolved.freeBytes < totalBytes) {
-      emit(onEvent, { type: 'space_error', required: totalBytes, free: resolved.freeBytes });
-      throw new BackupError('insufficient_space', '目標磁碟空間不足', { required: totalBytes, free: resolved.freeBytes });
+  let target = null;
+  const validateTarget = (result) => {
+    if (result.ok && expectedVolumeUuid && result.info?.uuid && result.info.uuid !== expectedVolumeUuid) {
+      result = { ...result, ok: false, reason: 'uuid_mismatch', expectedUuid: expectedVolumeUuid };
+    }
+    if (!result.ok) {
+      emit(onEvent, { type: 'target_error', reason: result.reason, target: result });
+      throw new BackupError(result.reason, `備份目標無法使用：${result.reason}`, result);
     }
   };
-  if (!lazyTarget) checkSpace(target);
-
-  /** 取得（並快取）目標狀態；lazy 模式下會在此時才等外接碟。 */
-  const resolveTarget = async () => {
-    if (target) return target;
-    target = await opts.ensureTarget();
-    if (!target.ok) {
-      emit(onEvent, { type: 'target_error', reason: target.reason, target });
-      throw new BackupError(target.reason, `備份目標無法使用：${target.reason}`, target);
-    }
-    checkSpace(target);
-    return target;
+  const activate = () => !dryRun && db.activateTarget(root, target?.info?.uuid || expectedVolumeUuid || undefined);
+  // 尚未確認磁碟且沒有指定 UUID 時，不把上次已知的 UUID 改成空值。
+  if (expectedVolumeUuid) activate();
+  const scanErrors = opts.scanErrors?.length || 0;
+  const pendingOnly = opts.onlyPending && !dryRun;
+  // 預覽只規劃路徑，不啟動 Photos 匯出或把未下載的描述列算成失敗。
+  const allAssets = dryRun ? [...(opts.assets || []), ...(opts.downloads || [])] : opts.assets || [];
+  const allDownloads = dryRun ? [] : opts.downloads || [];
+  const sourcePath = item => item.path || (item.uuid && 'photos://' + item.uuid);
+  const pendingFilter = () => {
+    const versions = pendingOnly && db.doneSourceVersions(source.id);
+    return (item) => !versions || !db.isDoneVersion(versions.get(sourcePath(item)), item);
   };
-
+  const pending = pendingFilter();
+  let assets = allAssets.filter(pending);
+  let downloads = allDownloads.filter(pending);
+  const bytes = (list) => list.reduce((sum, item) => sum + (item.size || 0), 0);
+  let totalCopy = assets.length + downloads.length + scanErrors;
+  let totalBytes = bytes(assets) + bytes(downloads);
+  const checkSpace = () => {
+    if (target.freeBytes != null && target.freeBytes < totalBytes) {
+      emit(onEvent, { type: 'space_error', required: totalBytes, free: target.freeBytes });
+      throw new BackupError('insufficient_space', '目標磁碟空間不足', { required: totalBytes, free: target.freeBytes });
+    }
+  };
   const runId = dryRun ? null : db.startRun(source.id, totalCopy);
   const counters = { copied: 0, skipped: 0, deduped: 0, failed: 0, bytesCopied: 0 };
   let copyDone = 0;
@@ -118,13 +105,12 @@ async function runBackupLanes(opts) {
     return {
       type: 'progress',
       copy: { done: copyDone, total: totalCopy, ...counters },
-      download: { done: dlDone, total: totalDownload, failed: dlFailed },
+      download: { done: dlDone, total: downloads.length, failed: dlFailed },
       rateBytesPerSec: Math.round(rate),
       etaMs,
       elapsedMs: Date.now() - startedAt,
     };
   };
-  emitProgress(onEvent, progress());
 
   // ---- 複製單筆（原本的逐檔流程）----
   const processAsset = async (asset) => {
@@ -138,6 +124,7 @@ async function runBackupLanes(opts) {
       kind: asset.kind,
       sourceLabel: source.label,
       filename: asset.filename,
+      ...asset.archiveMeta,
     };
     const segments = buildDestSegments(template, meta);
     const destDir = path.join(root, ...segments);
@@ -145,18 +132,17 @@ async function runBackupLanes(opts) {
 
     try {
       const existing = db.findBySourcePath(source.id, asset.path);
-      // 快速檢查：路徑 + size 相同即視為已備份
+      // 快速檢查必須是當前目標的同一來源版本。
       // （Photos 資產的 source_path 是 photos://<uuid>，實體檔在 filePath／dest_path）
       if (
-        existing &&
-        existing.backup_status === 'done' &&
+        !dryRun && existing?.backup_status === 'done' && db.isDoneVersion(existing, asset) &&
         existing.dest_path &&
         (await fsutil.existsWithSize(existing.dest_path, asset.size))
       ) {
         counters.skipped += 1;
         emit(onEvent, {
           type: 'skip',
-          index: copyDone,
+          index: copyDone + 1,
           total: totalCopy,
           asset: asset.path,
           dest: existing.dest_path,
@@ -168,7 +154,7 @@ async function runBackupLanes(opts) {
       if (dryRun) {
         emit(onEvent, {
           type: 'plan',
-          index: copyDone,
+          index: copyDone + 1,
           total: totalCopy,
           asset: asset.path,
           dest: expectedDest,
@@ -179,9 +165,16 @@ async function runBackupLanes(opts) {
       }
 
       const sourceFile = asset.filePath || asset.path; // Photos 資產的 path 是身分識別（photos://uuid）
-      // 目標已存在同大小的檔案（換電腦或重建索引後）→ 直接視為已備份，避免複製成 (1)
-      const twinDest = db.findDoneByDestPath(expectedDest);
-      if (twinDest && (await fsutil.existsWithSize(expectedDest, asset.size))) {
+      // 重建索引可能沒算 hash，舊 hash 也可能失效。索引只用來找候選，實際比對檔案。
+      const sha256 = await sha256File(sourceFile);
+      const matchesSource = async (file) => {
+        const st = await fsp.lstat(file).catch(err => {
+          if (err.code !== 'ENOENT') throw err;
+        });
+        return st?.isFile() && st.size === asset.size && (await sha256File(file)) === sha256;
+      };
+      // 重建後的舊索引未必有卷宗 UUID；仍可直接核對當前目標內的同名檔。
+      if (path.resolve(sourceFile) !== expectedDest && await matchesSource(expectedDest)) {
         counters.skipped += 1;
         db.upsertAsset({
           source_id: source.id,
@@ -189,7 +182,7 @@ async function runBackupLanes(opts) {
           filename: asset.filename,
           size: asset.size,
           mtime: asset.mtimeMs,
-          sha256: twinDest.sha256 || null,
+          sha256,
           width: asset.width,
           height: asset.height,
           captured_at: asset.date,
@@ -204,7 +197,7 @@ async function runBackupLanes(opts) {
         });
         emit(onEvent, {
           type: 'skip',
-          index: copyDone,
+          index: copyDone + 1,
           total: totalCopy,
           asset: asset.path,
           dest: expectedDest,
@@ -213,14 +206,13 @@ async function runBackupLanes(opts) {
         return 'ok';
       }
 
-      const sha256 = await sha256File(sourceFile);
       const twin = db.findDoneBySha(sha256);
       let destPath;
-      if (twin && twin.dest_path && (await fsutil.existsWithSize(twin.dest_path, asset.size))) {
+      if (twin?.dest_path && twin.dest_path !== expectedDest && (await matchesSource(twin.dest_path))) {
         destPath = twin.dest_path;
         counters.deduped += 1;
         counters.skipped += 1;
-        emit(onEvent, { type: 'dedupe', index: copyDone, total: totalCopy, asset: asset.path, dest: destPath });
+        emit(onEvent, { type: 'dedupe', index: copyDone + 1, total: totalCopy, asset: asset.path, dest: destPath });
       } else {
         const targetPath = await fsutil.uniqueTargetPath(destDir, asset.filename);
         const result = await fsutil.copyFileAtomic(sourceFile, targetPath, asset.size);
@@ -251,7 +243,7 @@ async function runBackupLanes(opts) {
 
       emit(onEvent, {
         type: 'file',
-        index: copyDone,
+        index: copyDone + 1,
         total: totalCopy,
         copied: counters.copied,
         skipped: counters.skipped,
@@ -264,119 +256,185 @@ async function runBackupLanes(opts) {
       return 'ok';
     } catch (err) {
       counters.failed += 1;
-      if (asset.path) {
+      if (!dryRun && asset.path) {
         try {
           const existing = db.findBySourcePath(source.id, asset.path);
           if (existing) db.setBackupStatus(existing.id, 'failed');
+          else db.upsertAsset({
+            source_id: source.id, source_path: asset.path, filename: asset.filename, kind: asset.kind,
+            size: asset.size, mtime: asset.mtimeMs, captured_at: asset.date, date_source: asset.dateSource,
+            camera_make: asset.make, camera_model: asset.camera, width: asset.width, height: asset.height,
+            backup_status: 'failed',
+          });
         } catch {
           /* ignore */
         }
       }
-      emit(onEvent, { type: 'error', index: copyDone, total: totalCopy, asset: asset.path, error: String(err.message || err) });
-      if (err.code === 'ENODEV' || err.code === 'ENOENT' || err.code === 'EIO') {
+      emit(onEvent, { type: 'error', index: copyDone + 1, total: totalCopy, asset: asset.path, error: String(err.message || err) });
+      if (err.code === 'ENODEV' || err.code === 'ENOENT' || err.code === 'EIO' || err.code === 'ENOSPC') {
         return 'stop'; // 裝置消失/斷線：停下整個 job，已完成檔保留
       }
-      return 'ok';
+      return 'failed';
     }
   };
 
-  // ---- 兩條佇列 ----
-  // available：本機已有的資產；downloaded：缺圖下載完成、等著複製的。
-  // 背壓只算「已下載待複製」的量，不能把整批本機資產算進去，否則下載 lane 會被卡到最後才開跑。
-  const availableQueue = [...assets];
+  // 背壓只計下載中的預留位置和已匯出檔案，不包含本機資產。
   const downloadedQueue = [];
-  let downloadFinished = totalDownload === 0 || typeof downloadFn !== 'function';
-  const downloadLane = (async () => {
-    if (downloadFinished) return;
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < downloads.length) {
-        if (stop || signal?.aborted) break;
-        const item = downloads[cursor];
-        cursor += 1;
-        // 背壓：只限制「已下載但還沒複製」的數量
-        while (downloadedQueue.length >= queueLimit && !stop && !signal?.aborted) await sleep(pollMs);
-        if (stop || signal?.aborted) break;
+  const exportedPairs = new Map();
+  const releases = new Set(allAssets.filter(a => a.release));
+  const release = async (asset) => {
+    if (releases.delete(asset)) await asset.release();
+  };
+  const failures = [];
+  let cursor = 0;
+  let inFlight = 0;
+  let workerError;
+  const worker = async () => {
+    try {
+      while (!stop && !signal?.aborted) {
+        if (cursor >= downloads.length && target) break;
+        if (cursor >= downloads.length || downloadedQueue.length + inFlight >= Math.max(1, queueLimit)) {
+          await sleep(pollMs);
+          continue;
+        }
+        const item = downloads[cursor++];
+        let result, error;
+        inFlight++;
         try {
-          const asset = await downloadFn(item);
-          dlDone += 1;
-          if (asset) {
-            downloadedQueue.push(asset);
-            emit(onEvent, { type: 'download', asset: asset.path, filename: asset.filename });
-          } else {
-            dlFailed += 1;
-            emit(onEvent, { type: 'download_error', reason: 'failed' });
-          }
+          result = await downloadFn(item);
         } catch (err) {
-          dlDone += 1;
-          dlFailed += 1;
-          emit(onEvent, { type: 'download_error', reason: String((err && err.message) || err) });
+          error = err;
+        } finally {
+          inFlight--;
+        }
+        dlDone++;
+        if (result) {
+          const batch = Array.isArray(result) ? result : [result];
+          totalCopy += batch.length - 1;
+          totalBytes += bytes(batch) - (item.size || 0);
+          for (const asset of batch) {
+            if (asset.release) releases.add(asset);
+            if (asset.synthetic && asset.photoPath) exportedPairs.set(asset.path, asset);
+            downloadedQueue.push(asset);
+          }
+          for (const asset of batch) emit(onEvent, { type: 'download', asset: asset.path, filename: asset.filename });
+        } else {
+          dlFailed++;
+          failures.push(item);
+          if (error?.code === 'ENOSPC') stop = true;
+          emit(onEvent, { type: 'download_error', asset: item.path, reason: String(error?.message || error || 'failed') });
         }
         emit(onEvent, progress());
       }
-    };
-    try {
-      await Promise.all(Array.from({ length: Math.max(1, downloadConcurrency) }, worker));
-    } finally {
-      downloadFinished = true;
+    } catch (err) {
+      workerError = err;
+      stop = true;
     }
-  })();
-
-  // ---- 複製 lane（主迴圈）----
-  while (!stop) {
-    if (signal?.aborted) {
-      interrupted = true;
-      break;
-    }
-    // 剛下載好的優先處理，讓下載與複製真正交替進行
-    let asset = null;
-    if (downloadedQueue.length) asset = downloadedQueue.shift();
-    else if (availableQueue.length) asset = availableQueue.shift();
-    if (!asset) {
-      if (downloadFinished) break;
-      await sleep(pollMs);
-      continue;
-    }
-    // 複製前才等目標（下載 lane 已經在跑，符合「下載先行、複製等碟」）
-    await resolveTarget();
-    copyDone += 1;
-    const outcome = await processAsset(asset);
-    emit(onEvent, progress());
-    if (outcome === 'stop') {
-      interrupted = true;
-      break;
-    }
-  }
-  if (interrupted) stop = true;
-  await downloadLane.catch(() => {});
-
-  const summary = {
-    runId,
-    total: totalCopy,
-    copied: counters.copied,
-    skipped: counters.skipped,
-    deduped: counters.deduped,
-    failed: counters.failed,
-    downloaded: dlDone - dlFailed,
-    downloadFailed: dlFailed,
-    interrupted,
-    bytesCopied: counters.bytesCopied,
-    totalBytes,
   };
-  if (runId !== null) {
-    db.finishRun(runId, {
-      copied: counters.copied,
-      skipped: counters.skipped,
-      failed: counters.failed,
-      note: interrupted ? 'interrupted' : null,
-    });
+
+  let targetConfirmed = false;
+  let workers = [];
+  const startDownloads = () => {
+    emit(onEvent, progress());
+    if (allDownloads.length) workers = Array.from({ length: Math.max(1, downloadConcurrency) }, worker);
+  };
+  let completed = false;
+  try {
+    if (lazyTarget) startDownloads();
+    if (!signal?.aborted) {
+      target = lazyTarget ? await opts.ensureTarget() : await volume.checkTarget(root, expectedVolumeUuid);
+      if (!signal?.aborted) {
+        validateTarget(target);
+        // 等碟前只能用上次的投影。若實際卷宗不同，補回先前略過的來源。
+        if (activate() && pendingOnly) {
+          const keep = pendingFilter();
+          const next = allAssets.filter(keep);
+          const started = downloads.slice(0, cursor);
+          const claimed = new Set(started);
+          const planned = started.concat(allDownloads.filter(item => !claimed.has(item) && keep(item)));
+          totalCopy += next.length + planned.length - assets.length - downloads.length;
+          totalBytes += bytes(next) + bytes(planned) - bytes(assets) - bytes(downloads);
+          assets = next;
+          downloads = planned;
+        }
+        targetConfirmed = true;
+        checkSpace();
+        if (!lazyTarget) startDownloads();
+      }
+    }
+    if (pendingOnly) {
+      const total = allAssets.length + allDownloads.length;
+      const count = assets.length + downloads.length;
+      emit(onEvent, { type: 'pending_only', total, pending: count, skipped: total - count });
+    }
+    let local = 0;
+    while (!stop && !signal?.aborted) {
+      if (!downloadedQueue.length && local >= assets.length) {
+        if (dlDone === downloads.length) break;
+        await sleep(pollMs);
+        continue;
+      }
+      const asset = downloadedQueue.length ? downloadedQueue.shift() : assets[local++];
+      try {
+        const outcome = await processAsset(asset);
+        copyDone++; // 每次複製處理結束計一次，包含失敗；未開始的取消項目不計。
+        if (outcome === 'stop') stop = true;
+      } finally {
+        await release(asset);
+      }
+      emit(onEvent, progress());
+    }
+    completed = !stop && !signal?.aborted;
+  } finally {
+    stop = true;
+    await Promise.all(workers);
+    interrupted = !completed || !!workerError;
+    try {
+      const cleaned = await Promise.allSettled(Array.from(releases, release));
+      const rejected = cleaned.find(r => r.status === 'rejected');
+      if (!dryRun && targetConfirmed) {
+        // 匯出時才出現的 MOV 不在 main 的原始掃描清單。等兩條 lane 都結束再關聯。
+        for (const [videoPath, asset] of exportedPairs) {
+          const photo = db.findBySourcePath(source.id, asset.photoPath);
+          if (!photo) continue;
+          // 照片寫完就取消時仍保留影片身分，否則下次掃描只看得到已完成的照片。
+          const video = db.findBySourcePath(source.id, videoPath) || db.registerAsset({
+            source_id: source.id, source_path: videoPath, filename: asset.filename, kind: asset.kind,
+            size: asset.size, captured_at: asset.date, date_source: asset.dateSource,
+            camera_make: asset.make, camera_model: asset.camera,
+          });
+          if (video.linked_to !== photo.id) db.setLinkedTo(video.id, photo.id);
+        }
+        for (const item of failures) {
+          const key = sourcePath(item);
+          if (!key) continue;
+          const existing = db.findBySourcePath(source.id, key);
+          if (existing?.backup_status === 'done' && db.isDoneVersion(existing, item)) continue;
+          db.upsertAsset({ source_id: source.id, source_path: key, filename: item.filename || path.basename(key),
+            kind: item.kind, size: item.size, mtime: item.mtimeMs, captured_at: item.date,
+            date_source: item.dateSource, width: item.width, height: item.height,
+            camera_make: item.make, camera_model: item.camera, backup_status: 'failed' });
+        }
+      }
+      if (workerError) throw workerError;
+      if (rejected) throw rejected.reason;
+    } catch (err) {
+      interrupted = true;
+      throw err;
+    } finally {
+      if (runId !== null) db.finishRun(runId, {
+        total: totalCopy, copied: counters.copied, skipped: counters.skipped,
+        failed: counters.failed + dlFailed + scanErrors, note: interrupted ? 'interrupted' : null,
+      });
+    }
   }
+  const summary = {
+    runId, total: totalCopy, ...counters, downloaded: dlDone - dlFailed, downloadTotal: downloads.length,
+    downloadFailed: dlFailed, scanErrors, totalFailed: counters.failed + dlFailed + scanErrors,
+    interrupted, totalBytes,
+  };
   emit(onEvent, { type: 'done', summary });
   return summary;
-}
-
-function emitProgress(onEvent, payload) {
-  emit(onEvent, payload);
 }
 
 /** 相容舊呼叫：全部資產都已可用（資料夾來源）。 */

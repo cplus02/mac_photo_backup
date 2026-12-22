@@ -34,7 +34,7 @@ const state = {
   dups: [],
   dupSelection: new Set(),
   ruleDraft: { segments: [], active: 0 },
-  busy: false,
+  get busy() { return !!workflow.job; },
 };
 
 /* ---------- 格式化 ---------- */
@@ -96,13 +96,12 @@ async function refreshAll() {
     window.api.runs(),
   ]);
   state.settings = settings;
-  window.api.assets
-    .failed()
-    .then((n) => {
+  retryTargets(sources)
+    .then(({ count: n }) => {
       const btn = $('#btnRetryFailed');
       if (!btn) return;
       btn.className = 'btn' + (n ? ' warn' : '');
-      btn.textContent = n ? '↻ 重試失敗（' + n + '）' : '↻ 重試失敗';
+      renderRetryLabel(n);
       btn.disabled = n === 0;
     })
     .catch(() => {});
@@ -190,30 +189,30 @@ function startTargetPoll() {
   }, interval);
 }
 function renderTargets() {
-  const t = state.target || {};
+  const target = state.target || {};
   const root = (state.settings && state.settings.backupRoot) || '—';
   setText('[data-dest-path]', root);
-  const waiting = !t.ok && (t.reason === 'not_mounted' || t.reason === 'not_directory') && targetMissingSince && Date.now() - targetMissingSince < 120000;
-  const pill = t.ok ? '可用' : waiting ? '等待中' : t.reason === 'not_mounted' || t.reason === 'not_directory' ? '未連接' : '不可用';
+  const waiting = !target.ok && (target.reason === 'not_mounted' || target.reason === 'not_directory') && targetMissingSince && Date.now() - targetMissingSince < 120000;
+  const pill = target.ok ? '可用' : waiting ? '等待中' : target.reason === 'not_mounted' || target.reason === 'not_directory' ? '未連接' : '不可用';
   $$('[data-dest-pill]').forEach((node) => {
-    node.textContent = pill;
-    node.className = 'pill ' + (t.ok ? 'ok' : waiting ? 'warn' : t.reason === 'not_mounted' || t.reason === 'not_directory' ? 'bad' : 'warn');
+    node.textContent = t(pill);
+    node.className = 'pill ' + (target.ok ? 'ok' : waiting ? 'warn' : target.reason === 'not_mounted' || target.reason === 'not_directory' ? 'bad' : 'warn');
   });
-  const meta = t.ok
-    ? (t.info && t.info.name ? t.info.name : '本機') + ' · 剩餘 ' + fmtBytes(t.freeBytes)
-    : t.reason === 'not_mounted'
+  const meta = target.ok
+    ? (target.info && target.info.name ? target.info.name : '本機') + ' · 剩餘 ' + fmtBytes(target.freeBytes)
+    : target.reason === 'not_mounted'
       ? '外接碟未連接：接上後重新整理即可'
-      : '目標無法使用：' + (t.reason || '未知');
+      : '目標無法使用：' + (target.reason || '未知');
   setText('[data-dest-meta]', meta);
 
   // 側欄燈號：綠=可用、黃=等待中／檢查中、紅=逾時仍找不到
   const badge = $('#envBadge');
   badge.classList.remove('ok', 'warn', 'bad');
-  const unavailable = t.reason === 'not_mounted' || t.reason === 'not_directory';
+  const unavailable = target.reason === 'not_mounted' || target.reason === 'not_directory';
   const waitingMs = targetMissingSince ? Date.now() - targetMissingSince : 0;
   const giveUpMs = 120000; // 等超過 2 分鐘才轉紅
-  const stillWaiting = !t.ok && unavailable && waitingMs < giveUpMs;
-  badge.classList.add(t.ok ? 'ok' : stillWaiting ? 'warn' : 'bad');
+  const stillWaiting = !target.ok && unavailable && waitingMs < giveUpMs;
+  badge.classList.add(target.ok ? 'ok' : stillWaiting ? 'warn' : 'bad');
   const env = $('#envText');
   const reasonText = {
     not_mounted: '備份目標未連接',
@@ -222,25 +221,25 @@ function renderTargets() {
     not_writable: '目標不可寫入',
     volume_info_failed: '讀不到目標磁碟資訊',
   };
-  env.textContent = t.ok
+  env.textContent = target.ok
     ? '備份目標已連接'
     : stillWaiting
       ? '等待外接碟上線…（' + Math.round(waitingMs / 1000) + 's）'
-      : reasonText[t.reason] || '備份目標不可用：' + (t.reason || '未知');
-  const waited = t.attempts > 1 ? '（檢查 ' + t.attempts + ' 次、' + Math.round((t.waitedMs || 0) / 1000) + ' 秒）' : '';
+      : reasonText[target.reason] || '備份目標不可用：' + (target.reason || '未知');
+  const waited = target.attempts > 1 ? '（檢查 ' + target.attempts + ' 次、' + Math.round((target.waitedMs || 0) / 1000) + ' 秒）' : '';
   env.title = env.textContent + waited + (root ? ' · ' + root : '');
   badge.title = env.title;
 
   // 目標還沒就緒 → 背景持續重試，接上自動恢復
-  if (!t.ok) {
+  if (!target.ok) {
     startTargetPoll();
   } else {
     targetMissingSince = 0;
     stopTargetPoll();
   }
 
-  $('#dashSpace').textContent = t.ok ? fmtBytes(t.freeBytes) : '—';
-  $('#dashSpaceNote').textContent = t.ok ? root : meta;
+  $('#dashSpace').textContent = target.ok ? fmtBytes(target.freeBytes) : '—';
+  setText('#dashSpaceNote', target.ok ? root : meta);
 
   const tree = $('#dashTree');
   const segs = window.__lastPreviewSegments || [];
@@ -283,13 +282,13 @@ function renderDash() {
 /* ---------- 備份來源 ---------- */
 // 掃描時間縮短到「今天 15:23 / 12-20 15:23」，避免狀態欄折行
 function fmtScanTime(iso) {
-  if (!iso) return '尚未掃描';
+  if (!iso) return t('尚未掃描');
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '尚未掃描';
   const p = (n) => String(n).padStart(2, '0');
   const now = new Date();
   const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-  return '掃描 ' + (sameDay ? '今天' : p(d.getMonth() + 1) + '-' + p(d.getDate())) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  return t('掃描') + ' ' + (sameDay ? t('今天') : p(d.getMonth() + 1) + '-' + p(d.getDate())) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
 
 function renderSources() {
@@ -306,8 +305,8 @@ function renderSources() {
     const sub = kindTag + ' · ' + s.path;
     return (
       '<tr><td><div class="src-name" title="' + esc(label) + '">' + esc(label) + '</div>' +
-      '<div class="src-sub" title="' + esc(sub) + '"><span class="src-kind ' + kindClass + '">' + esc(kindTag) + '</span><span>' + esc(s.path) + '</span></div></td>' +
-      '<td><div class="src-status">' + pill + '</div><div class="src-time" title="' + esc(s.last_scanned_at ? fmtTime(s.last_scanned_at) : '尚未掃描') + '">' + esc(when) + '</div></td>' +
+      '<div class="src-sub" title="' + esc(sub) + '"><span class="src-kind ' + kindClass + '" title="' + esc(kindTag) + '">' + esc(kindTag) + '</span><span title="' + esc(s.path) + '">' + esc(s.path) + '</span></div></td>' +
+      '<td><div class="src-status">' + pill + '</div><div class="src-time" title="' + esc(s.last_scanned_at ? fmtTime(s.last_scanned_at) : t('尚未掃描')) + '">' + esc(when) + '</div></td>' +
       '<td class="mono src-num">' + fmtNum(s.done) + '</td>' +
       '<td class="mono src-num">' + fmtNum(s.pending) + '</td>' +
       '<td><div class="act-cell">' +
@@ -324,7 +323,10 @@ function renderSources() {
 /* ---------- 記錄 ---------- */
 function renderRuns() {
   const rows = state.runs.map((r) => {
-    const res = r.note === 'interrupted' ? '<span class="pill warn">中斷</span>' : r.failed > 0 ? '<span class="pill bad">有失敗</span>' : '<span class="pill ok">完成</span>';
+    const incomplete = !r.finished_at || r.note === 'interrupted';
+    const partial = r.failed > 0 || r.copied + r.skipped < r.total || r.note === 'partial';
+    const status = incomplete ? t('未完成') : partial ? t('部分完成') : t('完成');
+    const res = '<span class="pill ' + (incomplete || partial ? 'warn' : 'ok') + '" title="' + status + '">' + status + '</span>';
     const src = state.sources.find((s) => s.id === r.source_id);
     return (
       '<tr><td class="mono">' + esc(fmtTime(r.started_at)) + '</td><td title="' + esc(src ? src.path : '') + '">' + esc(src ? src.label : '—') +
@@ -1260,20 +1262,38 @@ function renderSettings() {
 }
 
 /* ---------- 備份流程 ---------- */
-function setBusy(on, label) {
-  state.busy = on;
+const workflow = new Workflow();
+
+function progressLabel(text) {
+  const el = $('#progLabel');
+  el.title = el.textContent = text;
+}
+
+function setBusy(kind, label) {
+  if (kind) workflow.begin(kind);
+  else workflow.job = null;
   const btn = $('#btnStartBackup');
-  btn.innerHTML = on ? '<i class="fa-solid fa-stop"></i> 取消' : '<i class="fa-solid fa-play"></i> 開始備份';
-  btn.classList.toggle('primary', !on);
-  btn.classList.toggle('cancel', on);
-  btn.title = on ? label || '' : '';
-  if (on) $('#progLabel').textContent = label || '準備中…'; // 結束時保留「完成」字樣
-  document.body.classList.toggle('busy', on);
-  if (!on) {
-    hideBusy();
-    $('#progBar').style.width = '0%';
-    $('#progDlBar').style.width = '0%';
-    $('#progDlRow').hidden = true;
+  const cancel = ['backup', 'scan', 'oneshot', 'rebuild'].includes(kind);
+  btn.disabled = !!kind && !cancel;
+  btn.innerHTML = cancel ? '<i class="fa-solid fa-stop"></i> ' + t('取消') : '<i class="fa-solid fa-play"></i> ' + t('開始備份');
+  btn.classList.toggle('primary', !cancel);
+  btn.classList.toggle('cancel', cancel);
+  btn.title = cancel ? t('取消') : t('開始備份');
+  document.body.classList.toggle('busy', !!kind);
+  if (label) {
+    progressLabel(label);
+    updateProgress({});
+  }
+}
+
+async function cancelJob() {
+  if (!workflow.cancel()) return;
+  $('#btnStartBackup').disabled = true;
+  if (workflow.job.kind === 'duplicates') dupProgress(t('正在停止…'));
+  else progressLabel(t('正在停止…'));
+  if (!workflow.job.stopWaiting) {
+    try { await window.api.backupCancel(); }
+    catch (err) { log(t('取消失敗') + ': ' + err.message, 'warn'); }
   }
 }
 
@@ -1283,16 +1303,16 @@ function updateProgress(p) {
   const c = p.copy || { done: 0, total: 0, copied: 0, skipped: 0, failed: 0 };
   const d = p.download || { done: 0, total: 0, failed: 0 };
   const cTotal = c.total || 0;
-  const cPct = cTotal ? Math.round((c.done / cTotal) * 100) : 0;
+  const cPct = cTotal ? Math.floor((c.done / cTotal) * 100) : 0;
   $('#progBar').style.width = cPct + '%';
   $('#progCopy').textContent = fmtNum(c.done) + ' / ' + fmtNum(cTotal) + (cTotal ? '（' + cPct + '%）' : '');
-  $('#progCopy').title = '已複製 ' + fmtNum(c.copied) + '、已存在／略過 ' + fmtNum(c.skipped) + '、失敗 ' + fmtNum(c.failed);
+  $('#progCopy').title = $('#progCopy').textContent + ' · ' + t('新增') + ' ' + fmtNum(c.copied) + ' · ' + t('略過') + ' ' + fmtNum(c.skipped) + ' · ' + t('失敗') + ' ' + fmtNum(c.failed);
 
   if (p.rateBytesPerSec || p.etaMs) {
     const rateText = p.rateBytesPerSec ? fmtBytes(p.rateBytesPerSec) + '/s' : '';
     const etaText = p.etaMs ? '剩餘 ' + fmtEta(p.etaMs) : '';
     const extra = [rateText, etaText].filter(Boolean).join(' · ');
-    if (extra) $('#progLabel').textContent = extra;
+    if (extra) progressLabel(extra);
   }
   const dTotal = d.total || 0;
   $('#progDlRow').hidden = dTotal === 0;
@@ -1300,11 +1320,11 @@ function updateProgress(p) {
     // 失敗的不能算成「已下載」：進度只計成功，失敗另外標出來
     const dFailed = d.failed || 0;
     const dOk = Math.max((d.done || 0) - dFailed, 0);
-    const dPct = Math.round((dOk / dTotal) * 100);
+    const dPct = Math.floor((dOk / dTotal) * 100);
     $('#progDlBar').style.width = dPct + '%';
     $('#progDl').textContent =
-      fmtNum(dOk) + ' / ' + fmtNum(dTotal) + (dFailed ? '（失敗 ' + fmtNum(dFailed) + '）' : '（' + dPct + '%）');
-    $('#progDl').title = '已下載 ' + fmtNum(dOk) + '、失敗 ' + fmtNum(dFailed) + '、共 ' + fmtNum(dTotal);
+      fmtNum(dOk) + ' / ' + fmtNum(dTotal) + ' (' + dPct + '%)' + (dFailed ? ' · ' + t('失敗') + ' ' + fmtNum(dFailed) : '');
+    $('#progDl').title = $('#progDl').textContent;
   }
 }
 
@@ -1323,26 +1343,25 @@ function setProgress(done, total, text) {
 
 async function startScan(sourceId) {
   if (state.busy) return;
-  setBusy(true, '掃描中…');
+  setBusy('scan', t('掃描中…'));
   switchTab('sources');
   try {
     const res = await window.api.scan(sourceId);
-    log('掃描完成：' + fmtNum(res.total) + ' 個媒體檔');
+    const errors = res.scanErrors || workflow.job.scanErrors;
+    const status = workflow.job.cancelled || res.interrupted || res.aborted ? t('未完成') : errors ? t('部分完成') : t('完成');
+    progressLabel(status);
+    log(t('掃描') + ' · ' + status + ': ' + fmtNum(res.total) + (errors ? ' · ' + t('掃描失敗') + ' ' + fmtNum(errors) : ''));
   } catch (err) {
-    log('掃描失敗：' + String((err && err.message) || err));
+    progressLabel(t('掃描失敗'));
+    log(t('掃描失敗') + ': ' + String(err.message || err), 'warn');
   }
   setBusy(false);
   await refreshAll();
 }
 
-async function startBackup(sourceId) {
-  if (state.busy) {
-    showBusy('正在停止備份，等目前檔案寫完…');
-    await window.api.backupCancel();
-    log('已要求取消，等目前檔案寫完…');
-    return;
-  }
-  const list = sourceId ? state.sources.filter((s) => s.id === sourceId) : state.sources.filter((s) => s.enabled);
+async function startBackup(sourceId, retryList) {
+  if (state.busy) return sourceId == null ? cancelJob() : undefined;
+  const list = retryList || (sourceId ? state.sources.filter((s) => s.id === sourceId) : state.sources.filter((s) => s.enabled));
   if (!list.length) {
     log('沒有可備份的來源，請先新增資料夾來源');
     switchTab('sources');
@@ -1356,24 +1375,22 @@ async function startBackup(sourceId) {
   }
   logLines.length = 0;
   paintLog();
-  setBusy(true, '開始備份…');
+  setBusy('backup', workflow.scan ? t('等待掃描…') : t('開始備份'));
   switchTab('sources');
-  let ok = 0;
-  let fail = 0;
-  for (const s of list) {
-    if (!state.busy) break;
-    log('掃描來源：' + (s.label || s.path));
-    try {
-      const res = await window.api.backupStart({ sourceId: s.id });
-      ok += res.summary.copied;
-      fail += res.summary.failed;
-      if (res.summary.interrupted) log('備份中斷（' + (s.label || s.path) + '）');
-    } catch (err) {
-      fail += 1;
-      log('失敗：' + String((err && err.message) || err));
-    }
+  const job = workflow.job;
+  try {
+    await workflow.run(list, s => {
+      progressLabel(t('掃描中…'));
+      updateProgress({});
+      log(t('掃描') + ': ' + (s.label || s.path));
+      return window.api.backupStart({ sourceId: s.id, failedOnly: !!retryList });
+    }, reportSource, err => log(t('備份失敗') + ': ' + String(err.message || err), 'warn'));
+    const status = job.cancelled ? t('未完成') : job.partial ? t('部分完成') : job.hasWork ? t('完成') : t('沒有待備份的照片');
+    progressLabel(status);
+    if (list.length > 1) log(status, job.cancelled || job.partial ? 'warn' : 'ok');
+  } finally {
+    setBusy(false);
   }
-  setBusy(false);
   await refreshAll();
   updatePreview();
 }
@@ -1386,13 +1403,41 @@ const DOWNLOAD_ERROR_TEXT = {
   'photos-unavailable': 'Photos 不在執行中或無法呼叫',
 };
 function downloadErrorText(code) {
+  if (state.lang === 'en') return code || 'Unknown';
   if (!code) return '未知';
   return DOWNLOAD_ERROR_TEXT[code] || String(code);
+}
+
+function reportSource(s) {
+  const job = workflow.job;
+  const progress = Workflow.progress(s, job.downloadTotal);
+  updateProgress(progress);
+  const partial = s.failed || s.downloadFailed || s.scanErrors || job.scanErrors || progress.copy.done < s.total;
+  if (partial) job.partial = true;
+  const status = s.interrupted || job.cancelled ? t('未完成') : partial ? t('部分完成') : s.total ? t('完成') : t('沒有待備份的照片');
+  job.hasWork ||= s.total > 0;
+  progressLabel(status);
+  log(status + ' · ' + [[t('新增'), s.copied], [t('略過'), s.skipped], [t('已下載'), s.downloaded],
+    [t('下載失敗'), s.downloadFailed], [t('掃描失敗'), s.scanErrors || job.scanErrors], [t('複製失敗'), s.failed]]
+    .filter(([, n], i) => i < 2 || n).map(([label, n]) => label + ' ' + fmtNum(n)).join(' · '),
+    partial || s.interrupted || job.cancelled ? 'warn' : 'ok');
+  job.scanErrors = 0;
+}
+
+function scanError(evt) {
+  if (workflow.job && !workflow.job.stopWaiting) workflow.job.scanErrors++;
+  log(t('掃描失敗') + ': ' + (evt.path || '') + ' ' + (evt.message || evt.error || evt.code), 'warn');
 }
 
 function handleBackupEvent(evt) {
   if (!evt || !evt.type) return;
   switch (evt.type) {
+    case 'waiting_scan':
+      progressLabel(t('等待掃描…'));
+      break;
+    case 'scan_error':
+      scanError(evt);
+      break;
     case 'scan':
       log('開始掃描…');
       break;
@@ -1414,6 +1459,7 @@ function handleBackupEvent(evt) {
       if (evt.skipped > 0) log('只備份未處理的 ' + fmtNum(evt.pending) + ' 筆（已備份 ' + fmtNum(evt.skipped) + ' 筆略過）');
       break;
     case 'progress':
+      if (workflow.job && evt.download) workflow.job.downloadTotal = evt.download.total;
       updateProgress(evt);
       break;
     case 'file':
@@ -1440,43 +1486,25 @@ function handleBackupEvent(evt) {
       log('重試下載 ' + evt.attempt + '/' + evt.of + '：' + evt.uuid + '（' + downloadErrorText(evt.error) + '）');
       break;
     case 'download_error':
-      log('下載失敗：' + evt.uuid + '（' + downloadErrorText(evt.error) + '）');
+      log(t('下載失敗') + ': ' + evt.uuid + ' (' + downloadErrorText(evt.error) + ')', 'warn');
       break;
     case 'download_summary':
       log(
-        '下載失敗 ' + fmtNum(evt.total) + ' 筆：' +
+        t('下載失敗') + ' ' + fmtNum(evt.total) + ': ' +
           evt.byReason.map((r) => downloadErrorText(r.reason) + ' ×' + fmtNum(r.count)).join('、'),
         'warn',
       );
       break;
     case 'error':
-      log('錯誤：' + evt.error + '（' + evt.asset + '）');
+      log(t('複製失敗') + ': ' + evt.error + ' (' + evt.asset + ')', 'warn');
       break;
     case 'target_error':
       log('目標無法使用：' + evt.reason);
-      setBusy(false);
       break;
     case 'space_error':
       log('空間不足：需要 ' + fmtBytes(evt.required) + '，可用 ' + fmtBytes(evt.free));
-      setBusy(false);
       break;
-    case 'done': {
-      setBusy(false);
-      const s = evt.summary;
-      const dlDone = (s.downloaded || 0) + (s.downloadFailed || 0);
-      updateProgress({
-        copy: { done: s.total, total: s.total, copied: s.copied, skipped: s.skipped, failed: s.failed },
-        download: { done: dlDone, total: dlDone, failed: s.downloadFailed || 0 },
-      });
-      if (s.downloadFailed) $('#progDl').title = '已下載 ' + fmtNum(s.downloaded || 0) + '、失敗 ' + fmtNum(s.downloadFailed) + '、共 ' + fmtNum(dlDone);
-      $('#progLabel').textContent = s.total ? '完成' : '沒有待備份的照片';
-      log(
-        '完成：新增 ' + s.copied + '、略過 ' + s.skipped + (s.downloaded ? '、下載 ' + s.downloaded : '') +
-          (s.downloadFailed ? '、下載失敗 ' + s.downloadFailed : '') + (s.interrupted ? '（已中斷）' : ''),
-        'ok',
-      );
-      break;
-    }
+    // Invocation results, not per-source done events, drive the batch.
     default:
       break;
   }
@@ -1521,7 +1549,7 @@ function renderDups() {
             '<input type="checkbox" data-sel="' + a.id + '"' + (state.dupSelection.has(a.id) ? ' checked' : '') + '>' +
             '<label class="keep"><input type="radio" name="keep-' + g.groupId + '" data-keep="' + g.groupId + ':' + a.id + '"' + (kept ? ' checked' : '') + '>保留</label>' +
             '<div class="th" data-thumb="' + a.id + '">' + esc(ext) + '</div>' +
-            '<div class="info"><div class="nm" title="' + esc(a.source_path) + '">' + esc(a.filename) + '</div>' +
+            '<div class="info" title="' + esc(a.source_path) + '"><div class="nm" title="' + esc(a.filename) + '">' + esc(a.filename) + '</div>' +
             '<div class="mut">' + fmtBytes(a.size) + ' · ' + (a.width ? a.width + '×' + a.height : '—') + ' · ' + esc(a.captured_at || '—') + '</div>' +
             '<div class="mut" title="' + esc(a.dest_path || '') + '">' + (a.backup_status === 'done' ? '已備份' : '待備份') + '</div></div></label>'
           );
@@ -1539,21 +1567,64 @@ function renderDups() {
   updateDupApply();
 }
 
+function dupProgress(text) {
+  const el = $('#dupProgress');
+  el.title = el.textContent = text;
+}
+
 async function scanDuplicates() {
-  if (state.busy) return;
-  state.busy = true;
-  $('#btnDupScan').disabled = true;
-  $('#dupProgress').textContent = '偵測中…';
+  if (state.busy) return workflow.job.kind === 'duplicates' ? cancelJob() : undefined;
+  setBusy('duplicates');
+  const hadSelection = state.dupKeep.size || state.dupSelection.size;
+  state.dupKeep.clear();
+  state.dupSelection.clear();
+  if (hadSelection && state.dups.length) renderDups();
+  $('#dupRoot').inert = true;
+  $('#btnDupDelete').disabled = true;
+  $('#btnDupDelete').textContent = t('刪除勾選（備份區）');
+  updateDupApply();
+  const btn = $('#btnDupScan');
+  btn.classList.toggle('cancel', true);
+  btn.lastChild.nodeValue = ' ' + t('取消');
+  dupProgress(t('偵測中…'));
   try {
     const res = await window.api.duplicates.scan();
-    $('#dupProgress').textContent =
-      '完成：掃描 ' + fmtNum(res.scanned) + ' 張、' + res.groups + ' 組重複、略過 ' + fmtNum(res.skipped) + ' 張';
+    if (res.cancelled || res.summary?.interrupted) {
+      dupProgress(t('已取消偵測，保留原有群組'));
+      return;
+    }
+    dupProgress(`${t('完成')} · ${t('掃描')} ${fmtNum(res.scanned)} · ${t('重複群組')} ${res.groups} · ${t('略過')} ${fmtNum(res.skipped)}`);
     await loadDups();
   } catch (err) {
-    $('#dupProgress').textContent = '偵測失敗：' + String((err && err.message) || err);
+    dupProgress(workflow.job.cancelled ? t('已取消偵測，保留原有群組') : t('偵測失敗') + ': ' + String(err.message || err));
   } finally {
-    state.busy = false;
-    $('#btnDupScan').disabled = false;
+    setBusy(false);
+    $('#dupRoot').inert = false;
+    btn.classList.toggle('cancel', false);
+    btn.lastChild.nodeValue = ' ' + t('重新偵測');
+  }
+}
+
+async function rebuildIndex(hash) {
+  if (state.busy) return;
+  switchTab('sources');
+  setBusy('rebuild', t('重建索引中…'));
+  try {
+    const res = await window.api.db.rebuild({ hash });
+    const cancelled = res.aborted || res.summary?.interrupted;
+    const status = cancelled ? t('索引重建已取消') : !res.failed ? t('索引重建完成')
+      : res.done ? t('索引重建部分完成') : t('重建索引失敗');
+    const text = `${status} · ${fmtNum(res.done || 0)} / ${fmtNum(res.total || 0)} · ${t('雜湊')} ${fmtNum(res.hashed || 0)} · ${t('失敗')} ${fmtNum(res.failed || 0)}`;
+    progressLabel(text);
+    log(text, cancelled || res.failed ? 'warn' : 'ok');
+    await refreshAll();
+    if (!hash) await renderDangerInfo();
+  } catch (err) {
+    const text = workflow.job.cancelled ? t('索引重建已取消') : t('重建索引失敗') + ': ' + String(err.message || err);
+    progressLabel(text);
+    log(text, 'warn');
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -1595,23 +1666,19 @@ function bindUi() {
       log('有工作進行中，請先等它結束');
       return;
     }
-    log('單次備份開始：' + dir);
+    log(t('單次備份') + ': ' + dir);
     switchTab('sources');
-    setBusy(true, '單次備份準備中…');
+    setBusy('oneshot', t('開始備份'));
     try {
       const res = await window.api.backupOneShot(dir);
-      log(
-        '單次備份完成：' + String(dir).split('/').pop() + ' → 新增 ' + res.summary.copied + '、略過 ' + res.summary.skipped +
-          (res.summary.failed ? '、失敗 ' + res.summary.failed : ''),
-        res.summary.failed ? '' : 'ok',
-      );
+      reportSource(res.summary);
       thumbCache.clear();
       await refreshAll();
     } catch (err) {
-      log('單次備份失敗：' + String((err && err.message) || err));
+      progressLabel(t('備份失敗'));
+      log(t('備份失敗') + ': ' + String(err.message || err), 'warn');
     } finally {
       setBusy(false);
-      $('#progLabel').textContent = '';
     }
   });
 
@@ -1660,7 +1727,7 @@ function bindUi() {
   $('#btnToggleLog').addEventListener('click', () => {
     const box = $('#logBox');
     box.hidden = !box.hidden;
-    $('#btnToggleLog').innerHTML = box.hidden ? '<i class="fa-solid fa-terminal"></i> 顯示記錄' : '<i class="fa-solid fa-terminal"></i> 隱藏記錄';
+    $('#btnToggleLog').lastChild.nodeValue = ' ' + t(box.hidden ? '顯示記錄' : '隱藏記錄');
   });
 
   $('#btnRecheckTarget').addEventListener('click', async () => {
@@ -1702,24 +1769,9 @@ function bindUi() {
   });
 
   $('#btnDbRebuild').addEventListener('click', async () => {
-    const root = (state.settings && state.settings.backupRoot) || '';
-    const ok = window.confirm(
-      '掃描備份目標並把既有檔案登記成「已備份」？\n\n' + root + '\n\n會計算 SHA-256（大庫需要一段時間，可取消）。',
-    );
-    if (!ok) return;
-    const btn = $('#btnDbRebuild');
-    btn.disabled = true;
-    $('#progLabel').textContent = '重建索引中…';
-    try {
-      const res = await window.api.db.rebuild({ hash: true });
-      log('索引重建完成：' + fmtNum(res.done) + ' / ' + fmtNum(res.total) + ' 個檔案、雜湊 ' + fmtNum(res.hashed) + '、失敗 ' + fmtNum(res.failed));
-      await refreshAll();
-    } catch (err) {
-      log('重建索引失敗：' + String((err && err.message) || err));
-    } finally {
-      btn.disabled = false;
-      $('#progLabel').textContent = '';
-    }
+    if (state.busy) return;
+    const root = state.settings?.backupRoot || '';
+    if (window.confirm(t('掃描備份目標並登記既有備份？計算 SHA-256 可能需要一些時間，可取消。') + '\n\n' + root)) await rebuildIndex(true);
   });
 
   $('#btnDupScan').addEventListener('click', scanDuplicates);
@@ -2258,17 +2310,18 @@ function updateDupApply() {
   if (!btn) return;
   const n = state.dupKeep.size;
   btn.disabled = n === 0;
-  btn.textContent = n ? '套用保留選擇（' + n + ' 組）' : '套用保留選擇';
+  btn.title = btn.textContent = t('套用保留選擇') + (n ? ' (' + n + ')' : '');
 }
 
 async function applyDupKeep() {
-  if (!state.dupKeep.size) return;
-  const plan = [];
-  for (const [groupId, keepId] of state.dupKeep.entries()) {
-    const group = state.dups.find((g) => g.groupId === Number(groupId));
-    if (!group) continue;
-    const deleteIds = group.assets.filter((a) => a.id !== keepId).map((a) => a.id);
-    if (deleteIds.length) plan.push({ keepId, deleteIds });
+  if (state.busy || !state.dupKeep.size) return;
+  const plan = Workflow.keepPlan(state.dups, state.dupKeep);
+  if (!plan) {
+    state.dupKeep.clear();
+    updateDupApply();
+    const msg = t('選擇已過期，請重新選取');
+    $('#dupProgress').title = $('#dupProgress').textContent = msg;
+    return;
   }
   const totalDelete = plan.reduce((sum, p) => sum + p.deleteIds.length, 0);
   const ok = window.confirm(
@@ -2314,39 +2367,74 @@ function showDupCompare(group) {
 }
 
 /* ---------- 驗證備份 / 失敗重試 ---------- */
-async function verifyBackup() {
-  const btn = $('#btnVerify');
-  if (btn) btn.disabled = true;
-  log('開始驗證備份（檢查目標檔案是否還在）…');
+function verifyBackup() {
+  const dialog = $('#verifyDialog');
+  if (state.busy || dialog.open) return;
+  dialog.returnValue = '';
+  dialog.onclose = () => {
+    if (['quick', 'full'].includes(dialog.returnValue)) runVerification(dialog.returnValue === 'full');
+  };
+  dialog.showModal();
+}
+
+async function runVerification(full) {
+  if (state.busy) return;
+  switchTab('sources');
+  setBusy('verify', t('驗證備份'));
   try {
-    const res = await window.api.verifyBackup();
-    log(
-      '驗證完成：檢查 ' + fmtNum(res.checked) + ' 筆，遺失／不一致 ' + fmtNum(res.missing) + ' 筆' +
-        (res.missing ? '（已改回待備份，重新備份即可補回）' : '') +
-        (res.skipped ? '；另有 ' + fmtNum(res.skipped) + ' 筆不在此備份碟，未檢查' : ''),
-      res.missing ? '' : 'ok',
-    );
+    const res = await window.api.verify({ full });
+    const incomplete = res.offline || res.aborted || res.skipped === true || res.checked < res.total;
+    const partial = res.missing || res.noBaseline || res.permissionDenied || res.unknown;
+    const status = incomplete ? t('未完成') : partial ? t('部分完成') : t('完成');
+    const details = [[t('待重備'), res.missing], [t('遺失'), res.missingFiles], [t('大小不符'), res.sizeMismatch],
+      [t('內容不符'), res.hashMismatch], [t('無比對基準'), res.noBaseline],
+      [t('權限不足'), res.permissionDenied], [t('無法檢查'), res.unknown],
+      [t('略過'), typeof res.skipped === 'number' && res.skipped]];
+    const text = [t('驗證備份'), status, fmtNum(res.checked || 0) + ' / ' + fmtNum(res.total || 0),
+      ...details.filter(([, n]) => n).map(([label, n]) => label + ' ' + fmtNum(n))];
+    if (res.offline) text.push(t('未連接'));
+    progressLabel(text.join(' · '));
+    log(text.join(' · '), incomplete || partial ? 'warn' : 'ok');
     await refreshAll();
   } catch (err) {
-    log('驗證失敗：' + String((err && err.message) || err));
+    progressLabel(t('驗證失敗'));
+    log(t('驗證失敗') + ': ' + String(err.message || err), 'warn');
   } finally {
-    if (btn) btn.disabled = false;
+    setBusy(false);
   }
 }
 
+function renderRetryLabel(count) {
+  const btn = $('#btnRetryFailed');
+  btn.dataset.count = count;
+  btn.textContent = '↻ ' + t('重試失敗') + (count ? ` (${count})` : '');
+}
+
+async function retryTargets(sources) {
+  const enabled = sources.filter(s => s.enabled && !s.hidden);
+  const counts = await Promise.all(enabled.map(s => window.api.assets.failed(s.id)));
+  return { list: enabled.filter((s, i) => counts[i] > 0), count: counts.reduce((a, b) => a + b, 0) };
+}
+
 async function retryFailed() {
-  const n = await window.api.assets.failed();
-  if (!n) {
-    log('沒有失敗的項目');
+  if (state.busy) return;
+  setBusy('retry');
+  let targets;
+  try {
+    targets = await retryTargets(state.sources);
+    if (!targets.count) {
+      progressLabel(t('沒有失敗的項目'));
+      return;
+    }
+    if (!window.confirm(t('只重試已啟用來源的 {n} 筆失敗項目？').replace('{n}', targets.count))) return;
+  } catch (err) {
+    progressLabel(t('無法重試'));
+    log(t('無法重試') + ': ' + String(err.message || err), 'warn');
     return;
+  } finally {
+    setBusy(false);
   }
-  const ok = window.confirm('把 ' + n + ' 筆失敗項目改回待備份並重跑？');
-  if (!ok) return;
-  await window.api.assets.retryFailed();
-  log('已重設 ' + n + ' 筆，開始備份…');
-  state.selected.clear();
-  await refreshAll();
-  startBackup(null);
+  await startBackup(null, targets.list);
 }
 
 /* ---------- 快取清理 ---------- */
@@ -2411,6 +2499,16 @@ function bindDragDrop() {
 
 /* ---------- 介面語言 ---------- */
 const I18N_EN = {
+  '刪除勾選（備份區）': 'Delete selected backups',
+  '未完成': 'Incomplete', '部分完成': 'Partially complete', '完成': 'Complete',
+  '掃描': 'Scan', '掃描中…': 'Scanning…', '等待掃描…': 'Waiting for scan…', '正在停止…': 'Stopping…',
+  '掃描失敗': 'Scan failed', '備份失敗': 'Backup failed', '下載失敗': 'Download failed', '複製失敗': 'Copy failed',
+  '取消失敗': 'Cancellation failed', '新增': 'Added', '略過': 'Skipped', '已下載': 'Downloaded',
+  '選擇已過期，請重新選取': 'Selection expired. Select again.',
+  '快速驗證': 'Quick', '完整驗證': 'Full', '驗證失敗': 'Verification failed',
+  '快速驗證檢查檔案是否存在及大小。完整驗證另比對 SHA-256，需時較久。': 'Quick checks file presence and size. Full also compares SHA-256 hashes and takes longer.',
+  '待重備': 'Needs backup', '無比對基準': 'No baseline', '權限不足': 'Permission denied', '無法檢查': 'Unknown errors',
+  '遺失': 'Missing', '大小不符': 'Size mismatch', '內容不符': 'Hash mismatch', '沒有待備份的照片': 'Nothing to back up',
   '總覽': 'Overview',
   '備份來源': 'Sources',
   '照片瀏覽': 'Browse',
@@ -2426,7 +2524,18 @@ const I18N_EN = {
   '記錄': 'Log',
   '顯示記錄': 'Show log',
   '隱藏記錄': 'Hide log',
-  '重試失敗': 'Retry failed',
+  '重試失敗': 'Retry failed', '無法重試': 'Retry failed to start', '沒有失敗的項目': 'No failed items',
+  '只重試已啟用來源的 {n} 筆失敗項目？': 'Retry only the {n} failed items from enabled sources?',
+  '掃描備份目標並登記既有備份？計算 SHA-256 可能需要一些時間，可取消。': 'Scan the destination and index existing backups? Computing SHA-256 may take a while. You can cancel.',
+  '索引中沒有可清除的備份。要掃描備份目標重建索引嗎？': 'No indexed backups to remove. Scan the destination to rebuild the index?',
+  '重建索引中…': 'Rebuilding index…', '索引重建已取消': 'Index rebuild cancelled', '雜湊': 'Hashed',
+  '索引重建部分完成': 'Index rebuild partially complete', '索引重建完成': 'Index rebuild complete', '重建索引失敗': 'Index rebuild failed',
+  '偵測中…': 'Scanning for duplicates…', '偵測失敗': 'Duplicate scan failed', '重複群組': 'Duplicate groups',
+  '已取消偵測，保留原有群組': 'Scan cancelled. Previous groups kept.',
+  '單次備份': 'One-time backup', 'Photos 圖庫': 'Photos Library', '重新檢查': 'Recheck', '變更…': 'Change…',
+  '尚未掃描': 'Not scanned', '今天': 'Today', '臨時': 'Temporary', '未備份': 'Pending',
+  '等待中': 'Waiting', '不可用': 'Unavailable',
+  '選一個資料夾，掃描＋備份一次就好，不留長期來源': 'Scan and back up a folder once without adding a permanent source.',
   '驗證備份': 'Verify backup',
   '重新偵測': 'Rescan duplicates',
   '套用保留選擇': 'Apply keep choice',
@@ -2496,6 +2605,30 @@ function applyLanguage(lang) {
     });
   }
   document.documentElement.lang = state.lang === 'en' ? 'en' : 'zh-Hant';
+  for (const [selector, label] of [['#verifyTitle', '驗證備份'], ['#verifyHelp', '快速驗證檢查檔案是否存在及大小。完整驗證另比對 SHA-256，需時較久。'],
+    ['#verifyDialog [value=cancel]', '取消'], ['#verifyDialog [value=quick]', '快速驗證'], ['#verifyDialog [value=full]', '完整驗證']]) {
+    const el = $(selector);
+    el.title = el.textContent = t(label);
+  }
+  for (const [selector, key] of [['#btnDbRebuild', '從備份目標重建索引'], ['#btnDupScan', workflow.job?.kind === 'duplicates' ? '取消' : '重新偵測'], ['#btnVerify', '驗證備份'], ['#btnAddPhotos', 'Photos 圖庫'], ['#btnAddSource', '資料夾'],
+    ['#btnOneShot', '單次備份'], ['#btnRecheckTarget', '重新檢查'], ['#tab-sources [data-goto=settings]', '變更…'],
+    ['#btnToggleLog', $('#logBox').hidden ? '顯示記錄' : '隱藏記錄']]) {
+    $(selector).lastChild.nodeValue = ' ' + t(key);
+  }
+  if (!state.dupSelection.size) $('#btnDupDelete').textContent = t('刪除勾選（備份區）');
+  $('#btnVerify').title = t('驗證備份');
+  $('#btnOneShot').title = t('選一個資料夾，掃描＋備份一次就好，不留長期來源');
+  $('#tab-sources .pathbox > span').textContent = t('備份目標');
+  $('#tab-sources h3.sec').firstChild.nodeValue = t('進度') + ' ';
+  $('#tab-sources .prog-lbl').textContent = t('備份');
+  $('#progDlRow .prog-lbl').textContent = t('下載');
+  renderRetryLabel(Number($('#btnRetryFailed').dataset.count));
+  renderSources();
+  renderTargets();
+  if (!state.busy) {
+    $('#btnStartBackup').title = t('開始備份');
+    $('#btnStartBackup').innerHTML = '<i class="fa-solid fa-play"></i> ' + t('開始備份');
+  }
 }
 
 /* ---------- 危險區域 ---------- */
@@ -2586,23 +2719,7 @@ async function clearBackupFiles() {
   const modeText = mode === 'permanent' ? '永久刪除（無法復原）' : '移到垃圾桶';
   if (!info.doneFiles) {
     // 之前只寫進（預設收起的）記錄，使用者會以為按鈕壞了
-    const rebuild = window.confirm(
-      '目前索引裡沒有「已備份」的檔案，所以沒有東西可以清除。\n\n' +
-        '如果備份碟上其實有檔案（例如索引被重置過），可以掃描備份目標重建索引。\n\n要現在重建索引嗎？',
-    );
-    if (rebuild) {
-      try {
-        $('#progLabel').textContent = '重建索引中…';
-        const res = await window.api.db.rebuild({ hash: false });
-        log('索引重建完成：' + fmtNum(res.done) + ' / ' + fmtNum(res.total) + ' 個檔案');
-        await refreshAll();
-        await renderDangerInfo();
-      } catch (err) {
-        log('重建索引失敗：' + String((err && err.message) || err));
-      } finally {
-        $('#progLabel').textContent = '';
-      }
-    }
+    if (window.confirm(t('索引中沒有可清除的備份。要掃描備份目標重建索引嗎？'))) await rebuildIndex(false);
     return;
   }
   const ok = await confirmTwice(
@@ -2738,6 +2855,9 @@ async function boot() {
   state.rule = await window.api.ruleMeta();
 
   window.api.onScanEvent((evt) => {
+    if (evt.type === 'start') workflow.scanStarted();
+    if (evt.type === 'done' || evt.type === 'error' || evt.fatal) workflow.scanEnded();
+    if (evt.type === 'scan_error' || evt.type === 'error') scanError(evt);
     if (evt.type === 'collecting') {
       $('#progLabel').textContent = '整理圖庫清單…（' + fmtNum(evt.done) + ' / ' + fmtNum(evt.total) + '）';
     } else if (evt.type === 'progress' && evt.described) {
@@ -2750,24 +2870,23 @@ async function boot() {
     } else if (evt.type === 'pruned') {
       log('已清理 ' + fmtNum(evt.removed) + ' 個失效的臨時來源（' + (evt.paths || []).join('、') + '）');
     } else if (evt.type === 'done') {
-      log('掃描完成：' + fmtNum(evt.total) + ' 個媒體檔已登記（狀態：未備份）');
-      $('#progLabel').textContent = '';
+      if (!state.busy) {
+        const status = evt.interrupted ? t('未完成') : evt.scanErrors ? t('部分完成') : t('完成');
+        log(t('掃描') + ' · ' + status + ': ' + fmtNum(evt.total));
+        progressLabel(status);
+      }
       refreshAll().catch(() => {});
     }
   });
   window.api.onBackupEvent(handleBackupEvent);
   window.api.db.onEvent((evt) => {
+    if (evt.type === 'scan_error') scanError(evt);
     if (evt.type === 'progress') {
-      $('#progLabel').textContent = '重建索引… ' + fmtNum(evt.done) + ' / ' + fmtNum(evt.total);
+      progressLabel(t('重建索引中…') + ' ' + fmtNum(evt.done) + ' / ' + fmtNum(evt.total));
     }
   });
   window.api.duplicates.onEvent((evt) => {
-    if (evt.type === 'progress') {
-      $('#dupProgress').textContent =
-        '偵測中：' + fmtNum(evt.done || 0) + ' / ' + fmtNum(evt.total || 0) + (evt.phase ? ' · ' + evt.phase : '');
-    } else if (evt.type === 'done') {
-      $('#dupProgress').textContent = '完成：' + evt.groups + ' 組、' + fmtNum(evt.assets) + ' 張';
-    }
+    if (evt.type === 'progress') dupProgress(t('偵測中…') + ' ' + fmtNum(evt.done || 0) + ' / ' + fmtNum(evt.total || 0));
   });
 
   bindUi();
@@ -2792,10 +2911,9 @@ async function boot() {
   });
   window.api.onVerifyEvent((evt) => {
     if (evt.type === 'progress') {
-      $('#progLabel').textContent = '驗證備份… ' + fmtNum(evt.checked) + ' / ' + fmtNum(evt.total);
-    } else if (evt.type === 'done') {
-      $('#progLabel').textContent = '';
-      if (evt.missing) log('驗證發現 ' + fmtNum(evt.missing) + ' 個目標檔案遺失，已改回待備份');
+      if (workflow.job?.kind === 'verify') progressLabel(t('驗證備份') + ' · ' + fmtNum(evt.checked) + ' / ' + fmtNum(evt.total));
+    } else if (evt.type === 'done' && workflow.job?.kind !== 'verify' && evt.missing) {
+      log(t('待重備') + ': ' + fmtNum(evt.missing), 'warn');
     }
   });
   await refreshAll();

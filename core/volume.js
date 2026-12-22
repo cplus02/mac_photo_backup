@@ -171,4 +171,22 @@ function isInside(parent, child) {
   return child === parent || child.startsWith(p);
 }
 
-module.exports = { volumeInfo, mountPointOf, checkTarget, waitForTarget, statfsSync, isInside };
+/** 刪除不能沿用 checkTarget：拔掉磁碟時不可建立目錄，也不能把查不到 UUID 當作吻合。 */
+async function deletionRoot(root, expectedUuid, probe = volumeInfo) {
+  if (!root || !path.isAbsolute(root)) throw new Error('no_target');
+  const absolute = path.resolve(root);
+  const real = await fsp.realpath(absolute);
+  const stat = await fsp.lstat(absolute);
+  if (!stat.isDirectory() || real === '/' || real === '/Volumes') throw new Error('unsafe_root');
+  const mount = /^\/Volumes\/[^/]+/.exec(absolute)?.[0] || /^\/Volumes\/[^/]+/.exec(real)?.[0];
+  let uuid = null;
+  if (mount || expectedUuid) {
+    const info = await probe(real);
+    if (!info.ok || (mount && info.mountPoint !== mount)) throw new Error('not_mounted');
+    uuid = info.uuid;
+    if (!uuid || (expectedUuid && uuid !== expectedUuid)) throw new Error('uuid_mismatch');
+  }
+  return { absolute, real, stat, uuid };
+}
+
+module.exports = { deletionRoot, volumeInfo, mountPointOf, checkTarget, waitForTarget, statfsSync, isInside };

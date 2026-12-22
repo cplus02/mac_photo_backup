@@ -57,7 +57,8 @@ contextBridge.exposeInMainWorld('api', {
     retryFailed: () => ipcRenderer.invoke('assets:retryFailed'),
   },
 
-  verifyBackup: () => ipcRenderer.invoke('backup:verify'),
+  verify: (opts) => ipcRenderer.invoke('backup:verify', opts),
+  verifyBackup: (opts) => ipcRenderer.invoke('backup:verify', opts),
 
   danger: {
     info: () => ipcRenderer.invoke('danger:info'),
@@ -103,7 +104,7 @@ contextBridge.exposeInMainWorld('api', {
     scan: () => ipcRenderer.invoke('duplicates:scan'),
     list: () => ipcRenderer.invoke('duplicates:list'),
     remove: (assetIds) => ipcRenderer.invoke('duplicates:delete', { assetIds }),
-    apply: (keepId, deleteIds) => ipcRenderer.invoke('duplicates:apply', { keepId, deleteIds }),
+    apply: (keepId, deleteIds, groupId) => ipcRenderer.invoke('duplicates:apply', { keepId, deleteIds, groupId }),
     onEvent: (cb) => {
       const fn = (_e, msg) => cb(msg);
       ipcRenderer.on('dup:event', fn);

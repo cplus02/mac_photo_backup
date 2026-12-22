@@ -1,14 +1,11 @@
 'use strict';
 // 產生示範素材（自繪漸層／幾何圖形，不使用任何私人照片或 Apple 素材），並拍下各頁截圖。
-const { _electron: electron } = require('playwright');
-const fs = require('node:fs');
+const { fork } = require('node:child_process');
+const { once } = require('node:events');
 const fsp = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
 const { buildJpeg } = require('../test/helpers/fixture');
-
-const OUT = path.join(__dirname, '..', 'docs', 'screenshots');
 
 // 取 fixture 產生的 APP1(Exif) 片段，塞進真正可解碼的 JPEG
 function app1Segment(dateTimeOriginal, make, model) {
@@ -42,27 +39,44 @@ async function makeArt(seed, w = 900, h = 675) {
   return Buffer.concat([base.subarray(0, 2), exif, base.subarray(2)]);
 }
 
-(async () => {
-  const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'pb-shots-'));
+async function capture(base) {
+  const { _electron: electron } = require('playwright');
+  let app, closing, cancelled = false;
+  const close = () => closing ??= app.close();
+  process.on('message', () => {
+    cancelled = true;
+    if (app) close().catch(console.error);
+  });
+  process.channel.unref();
   const src = path.join(base, 'DCIM');
   const dest = path.join(base, 'BACKUP');
-  const ud = path.join(base, 'ud');
-  await fsp.mkdir(src, { recursive: true });
-  await fsp.mkdir(dest, { recursive: true });
-  await fsp.mkdir(OUT, { recursive: true });
+  const ud = path.join(base, 'userData');
+  for (const dir of ['DCIM', 'BACKUP', 'userData', 'Pictures', 'Volumes', 'Trash']) {
+    await fsp.mkdir(path.join(base, dir));
+  }
 
   for (let i = 0; i < 28; i += 1) {
+    if (cancelled) return;
     const name = 'IMG_' + String(1000 + i) + '.JPG';
     await fsp.writeFile(path.join(src, name), await makeArt(i));
   }
   // 兩張完全相同的副本（測重複）
   await fsp.copyFile(path.join(src, 'IMG_1003.JPG'), path.join(src, 'IMG_1003-複本.JPG'));
 
-  const app = await electron.launch({
-    args: ['.'],
+  if (cancelled) return;
+  app = await electron.launch({
+    args: [path.join(__dirname, 'smoke-main.js'), '--user-data-dir=' + ud],
     cwd: path.join(__dirname, '..'),
-    env: Object.assign({}, process.env, { PHOTO_BACKUP_USER_DATA: ud }),
+    env: { HOME: base, CFFIXED_USER_HOME: base, TMPDIR: base, PATH: process.env.PATH, PHOTO_BACKUP_USER_DATA: ud },
   });
+  let shots;
+  try { if (!cancelled) shots = await capturePages(app, src, dest); }
+  finally { await close(); }
+  if (!cancelled) process.send(shots);
+}
+
+async function capturePages(app, src, dest) {
+  const shots = new Map();
   const page = await app.firstWindow();
   await page.waitForSelector('#nav button');
   await page.evaluate(async (o) => {
@@ -81,7 +95,9 @@ async function makeArt(seed, w = 900, h = 675) {
     await page.waitForTimeout(900);
     if (prep) await prep();
     await page.waitForTimeout(1200);
-    await page.screenshot({ path: path.join(OUT, name + '.png') });
+    const png = await page.screenshot();
+    const jpeg = await sharp(png).resize({ width: 1440 }).jpeg({ quality: 88, mozjpeg: true }).toBuffer();
+    shots.set(name + '.jpg', jpeg);
     console.log('shot ' + name);
   };
 
@@ -100,17 +116,50 @@ async function makeArt(seed, w = 900, h = 675) {
   await shoot('runs', 'runs');
   await shoot('settings', 'settings');
 
-  await app.close();
-  await fsp.rm(base, { recursive: true, force: true });
+  return shots;
+}
 
-  // 縮成 1440 寬 JPEG，控制 repo 大小
-  for (const name of await fsp.readdir(OUT)) {
-    if (!name.endsWith('.png')) continue;
-    const src = path.join(OUT, name);
-    const out = path.join(OUT, name.replace(/\.png$/, '.jpg'));
-    await sharp(src).resize({ width: 1440 }).jpeg({ quality: 88, mozjpeg: true }).toFile(out);
-    await fsp.rm(src);
+// 與 smoke.js 一樣，由父程序處理中斷與清理，避免 Playwright 提早結束程序。
+async function supervise() {
+  let worker, interrupted, shots;
+  const stop = signal => {
+    if (interrupted) return;
+    interrupted = signal;
+    process.exitCode = signal === 'SIGINT' ? 130 : 143;
+    if (worker?.connected) worker.send('stop', () => {});
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  const base = await fsp.mkdtemp('/private/tmp/pb-e2e-');
+  try {
+    if (interrupted) return;
+    worker = fork(__filename, [base], {
+      detached: true, serialization: 'advanced', stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      env: { ...process.env, HOME: base, CFFIXED_USER_HOME: base, TMPDIR: base },
+    });
+    worker.once('message', result => { shots = result; });
+    const [code] = await once(worker, 'exit');
+    if (interrupted) return;
+    if (code !== 0 || !shots) throw Error('截圖未完成');
+  } finally {
+    await fsp.rm(base, { recursive: true, force: true, maxRetries: 3 });
   }
-  const files = (await fsp.readdir(OUT)).map((f) => f + ' ' + Math.round(fs.statSync(path.join(OUT, f)).size / 1024) + 'KB');
-  console.log('files: ' + files.join(', '));
-})().catch((e) => { console.error('FAIL', e && e.message); process.exit(1); });
+
+  if (interrupted) return;
+  const out = path.join(__dirname, '..', 'docs', 'screenshots');
+  await fsp.mkdir(out, { recursive: true });
+  const stage = await fsp.mkdtemp(path.join(out, '.shots-'));
+  try {
+    for (const [name, jpeg] of shots) await fsp.writeFile(path.join(stage, name), jpeg);
+    if (interrupted) return;
+    for (const name of shots.keys()) await fsp.rename(path.join(stage, name), path.join(out, name));
+  } finally {
+    await fsp.rm(stage, { recursive: true, force: true });
+  }
+  console.log('screenshots: ' + out);
+}
+
+(process.send ? capture(process.argv[2]) : supervise()).catch(error => {
+  console.error('FAIL', error.message);
+  process.exitCode ||= 1;
+});

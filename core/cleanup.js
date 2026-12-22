@@ -1,93 +1,143 @@
 'use strict';
-// 危險操作：清除備份檔案與重置資料庫。
-// 原則：只動「index 記錄為已備份、且路徑在備份根目錄內」的檔案；根目錄本身永不刪除。
-
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const { deletionRoot, isInside } = require('./volume');
+const { sha256File } = require('./hash');
 
-function isInside(parent, child) {
-  const p = parent.endsWith('/') ? parent : parent + '/';
-  return child === parent || child.startsWith(p);
+// APFS 預設不分大小寫，且同一個檔名可能有不同 Unicode 組合。
+const key = file => path.resolve(file).normalize('NFD').toLowerCase();
+
+async function deletionPlan({ db, root, expectedUuid, probe }, selected) {
+  const rows = db.listDone();
+  // 舊記錄可能沒有 UUID，不能因未勾選有 UUID 的記錄就跳過卷宗核對。
+  const uuids = new Set(rows.map(row => row.dest_volume_uuid).filter(Boolean));
+  const active = db.db.prepare('SELECT root, uuid FROM active_target').get();
+  if (!active || (active.root && active.root !== path.resolve(root || '')) ||
+      (active.uuid && expectedUuid && active.uuid !== expectedUuid)) throw new Error('target_changed');
+  if (uuids.size > 1) throw new Error('uuid_mismatch');
+  const target = await deletionRoot(root, expectedUuid || active.uuid || uuids.values().next().value, probe);
+  const { absolute, real, stat, uuid } = target;
+  const sources = new Set();
+  // 包含未備份的原檔及單次備份（隱藏來源沒有可用的資料夾路徑）。
+  const originals = new Set();
+  const visible = db.listSources();
+  // rebuildFromTarget 以目標本身登記虛擬來源；其他來源及非自指記錄仍須保護。
+  const rebuilt = db.findRebuildSource(root);
+  for (const { source_id, source_path: file, dest_path } of db.db.prepare('SELECT source_id, source_path, dest_path FROM assets').iterate()) {
+    if (rebuilt && source_id === rebuilt.id && file === dest_path) continue;
+    if (path.isAbsolute(file)) originals.add(key(file));
+  }
+  const folders = new Set(visible.map(source => source.path).filter(file => file && path.isAbsolute(file)));
+  for (const { source_path: file } of db.db.prepare(`SELECT a.source_path FROM assets a
+      JOIN sources s ON s.id=a.source_id WHERE s.hidden=1`).iterate()) {
+    if (path.isAbsolute(file)) folders.add(path.dirname(file));
+  }
+  for (const folder of folders) {
+    sources.add(key(folder));
+    try {
+      sources.add(key(await fsp.realpath(folder)));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const retained = new Set(rows.filter(row => selected && !selected.has(row.id)).map(row => key(row.dest_path)));
+
+  // 其他版本或重疊根目錄也可能指向此檔，不能只看當前目標的投影。
+  for (const { dest_path: file } of db.db.prepare(`SELECT c.dest_path FROM asset_copies c
+      JOIN assets a ON a.id=c.asset_id CROSS JOIN active_target t
+      WHERE c.dest_path IS NOT NULL AND c.backup_status='done'
+        AND (c.source_version<>a.source_version OR c.root<>t.root OR c.uuid<>t.uuid)
+        AND (c.uuid='' OR t.uuid='' OR c.uuid=t.uuid)`).iterate()) retained.add(key(file));
+
+  async function inspect(members, deleting = true) {
+    const [row] = members;
+    if (!row || !path.isAbsolute(row.dest_path) || row.dest_path.split(path.sep).includes('..')) throw new Error('not_backed_up');
+    const file = path.resolve(row.dest_path);
+    if (file === absolute || !isInside(absolute, file)) throw new Error('outside_backup_root');
+    if (row.dest_volume_uuid && row.dest_volume_uuid !== uuid) throw new Error('uuid_mismatch');
+    const canonical = path.join(real, path.relative(absolute, file));
+    if (deleting) {
+      if (retained.has(key(file)) || retained.has(key(canonical))) throw new Error('shared_file');
+      if (originals.has(key(file)) || originals.has(key(canonical)) ||
+          [...sources].some(dir => isInside(dir, key(canonical)) || isInside(dir, key(file)))) throw new Error('source_file');
+    }
+    // 只將檔案本身的 ENOENT 視為已遺失；磁碟離線不能清索引。
+    const current = await fsp.lstat(absolute);
+    if (current.dev !== stat.dev || current.ino !== stat.ino) throw new Error('target_changed');
+    let entry;
+    try {
+      entry = await fsp.lstat(file);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      const parent = path.dirname(file);
+      if (await fsp.realpath(parent) !== path.dirname(canonical) || (await fsp.stat(parent)).dev !== stat.dev) throw new Error('unsafe_parent');
+      return { file, missing: true };
+    }
+    if (!entry.isFile() || entry.dev !== stat.dev || await fsp.realpath(file) !== canonical) throw new Error('unsafe_file');
+    if (deleting && entry.nlink !== 1) throw new Error('shared_file');
+    if (members.some(r => r.size != null && r.size !== entry.size)) throw new Error('file_changed');
+    const hashes = new Set(members.map(r => r.sha256).filter(Boolean));
+    if (hashes.size) {
+      if (hashes.size !== 1 || !hashes.has(await sha256File(file))) throw new Error('file_changed');
+      const after = await fsp.lstat(file);
+      if (after.dev !== entry.dev || after.ino !== entry.ino || after.ctimeMs !== entry.ctimeMs ||
+          await fsp.realpath(file) !== canonical) throw new Error('file_changed');
+    }
+    return { file, size: entry.size };
+  }
+
+  function forget(ids) {
+    for (const id of ids) db.markMissing(id);
+    db.removeDuplicateAssets(ids);
+  }
+  return { target, byId, inspect, forget };
 }
 
-/**
- * 清除備份檔案。
- * @param {object} opts
- * @param {object} opts.db index
- * @param {string} opts.root 備份根目錄
- * @param {(file:string)=>Promise<void>} opts.deleteFn 實際刪除方式（垃圾桶或永久刪除）
- * @param {(e:object)=>void} [opts.onEvent]
- * @param {AbortSignal} [opts.signal]
- * @param {boolean} [opts.markPending=true] 刪除後是否把 asset 改回待備份
- */
 async function clearBackupData(opts) {
-  const { db, root, deleteFn, onEvent, signal, markPending = true } = opts;
-  const rootAbs = path.resolve(root || '');
-  if (!rootAbs) throw new Error('沒有設定備份目標');
-  const rows = db.listDone();
-
-  // 同一個備份檔可能被多筆資產共用（dedupe），只刪一次
-  const byDest = new Map();
-  for (const row of rows) {
-    if (!row.dest_path) continue;
-    const dest = path.resolve(row.dest_path);
-    if (!isInside(rootAbs, dest)) continue; // 只處理備份根目錄內的檔案
-    if (!byDest.has(dest)) byDest.set(dest, []);
-    byDest.get(dest).push(row.id);
+  const { deleteFn, onEvent, signal, markPending = true } = opts;
+  const { target, byId, inspect, forget } = await deletionPlan(opts);
+  const { absolute: root, real, stat } = target;
+  const groups = new Map();
+  for (const row of byId.values()) {
+    if (!groups.has(row.dest_path)) groups.set(row.dest_path, []);
+    groups.get(row.dest_path).push(row);
   }
-
-  let files = 0;
-  let bytes = 0;
-  let failed = 0;
+  const result = { total: groups.size, files: 0, bytes: 0, failed: 0, removedDirs: 0, root };
   const dirs = new Set();
-
-  for (const [dest, ids] of byDest) {
-    if (signal && signal.aborted) break;
-    let size = 0;
+  for (const rows of groups.values()) {
+    if (signal?.aborted) break;
     try {
-      const st = await fsp.stat(dest);
-      size = st.size;
+      if (rows.some(row => row.dest_volume_uuid && row.dest_volume_uuid !== target.uuid)) throw new Error('uuid_mismatch');
+      const { file, missing, size } = await inspect(rows);
+      if (signal?.aborted) break;
+      if (!missing) {
+        await deleteFn(file);
+        result.files++;
+        result.bytes += size;
+        dirs.add(path.dirname(file));
+      }
+      if (markPending) forget(rows.map(row => row.id));
     } catch {
-      /* 檔案已不存在，仍要清掉記錄 */
+      result.failed++;
+      continue;
     }
-    try {
-      await deleteFn(dest);
-      files += 1;
-      bytes += size;
-    } catch (err) {
-      if ((err && err.code) !== 'ENOENT') {
-        failed += 1;
-        continue;
-      }
-    }
-    if (markPending) {
-      for (const id of ids) db.markMissing(id);
-    }
-    dirs.add(path.dirname(dest));
-    if (onEvent && files % 25 === 0) onEvent({ type: 'progress', files, total: byDest.size, bytes, failed });
+    if (result.files % 25 === 0) onEvent?.({ ...result, type: 'progress' });
   }
-
-  // 由深到淺移除空目錄（根目錄本身不刪）
-  let removedDirs = 0;
-  const sorted = Array.from(dirs).sort((a, b) => b.length - a.length);
-  for (const dir of sorted) {
-    let current = dir;
-    while (current !== rootAbs && isInside(rootAbs, current)) {
+  for (let dir of [...dirs].sort((a, b) => b.length - a.length)) {
+    while (!signal?.aborted && dir !== root && isInside(root, dir)) {
       try {
-        const entries = await fsp.readdir(current);
-        if (entries.length) break;
-        await fsp.rmdir(current);
-        removedDirs += 1;
-        current = path.dirname(current);
-      } catch {
-        break;
-      }
+        if (await fsp.realpath(dir) !== path.join(real, path.relative(root, dir)) || (await fsp.lstat(dir)).dev !== stat.dev) break;
+        await fsp.rmdir(dir); // 非空時由檔案系統拒絕
+        result.removedDirs++;
+        dir = path.dirname(dir);
+      } catch { break; }
     }
   }
-
-  const result = { total: byDest.size, files, bytes, failed, removedDirs, root: rootAbs };
-  if (onEvent) onEvent({ type: 'done', ...result });
+  result.cancelled = !!signal?.aborted;
+  result.ok = !result.cancelled && !result.failed;
+  onEvent?.({ type: 'done', ...result });
   return result;
 }
 
-module.exports = { clearBackupData, isInside };
+module.exports = { clearBackupData, deletionPlan, isInside };

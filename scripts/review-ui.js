@@ -1,0 +1,163 @@
+'use strict';
+// Browser-only renderer review. No Electron, IPC, filesystem-backed fixtures or real photos.
+// Playwright Inspector overrides even explicit headless mode. Check before importing it.
+if (process.env.PWDEBUG || process.env.npm_config_pwdebug || process.env.npm_package_config_pwdebug) {
+  throw new Error('Headless review only: unset PWDEBUG and its npm configuration.');
+}
+const { chromium } = require('playwright');
+const { pathToFileURL } = require('node:url');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+
+function preload(lang) {
+  const name = (lang === 'en' ? 'LongExternalDisk'.repeat(14) : '超長外接磁碟'.repeat(12));
+  const root = '/Volumes/' + name + '/' + name;
+  const filename = name + '.jpeg';
+  const summary = { total: 1, copied: 1, skipped: 0, failed: 0 };
+  const fake = window.fake = { calls: [], result: {}, root, filename, failed: 12345 };
+  const noop = () => {};
+  window.api = {
+    appInfo: () => ({ version: 'test' }), ruleMeta: () => ({ tokens: [] }), rulePreview: () => ({ segments: [], warnings: [] }),
+    settings: { get: () => ({ lang, backupRoot: root, ruleTemplate: { segments: [] } }) },
+    target: { check: () => ({ ok: true, info: { name } }) }, runs: () => [], treeCounts: () => ({}),
+    sources: { list: () => [1, 2].map(id => ({ id, path: root + '/' + id, enabled: true, done: 123456, pending: 123456, temporary: id === 2 })) },
+    assets: { stats: () => ({}), failed: async id => { if (fake.error) throw Error('mock retry'); return id === 1 ? fake.failed : 0; }, thumb: async () => null,
+      list: () => ({ rows: [{ id: 1, filename, source_path: root + '/' + filename }], total: 1 }),
+      retryFailed() { fake.calls.push('reset'); } },
+    cache: { info: () => ({}) }, db: { info: () => ({}), onEvent(fn) { fake.dbEvent = fn; } }, danger: { info: () => ({}), onEvent: noop },
+    duplicates: { list: () => [], onEvent: noop }, onScanEvent: noop, onBackupEvent: noop, onMenuAction: noop, onVerifyEvent: noop,
+    verify({ full }) { fake.calls.push(full); if (fake.error) throw Error('mock verify'); return fake.result; },
+    pickDir: () => root, backupOneShot(dir) { if (fake.error) throw Error('mock one shot'); fake.calls.push(dir); return { summary }; },
+    backupStart({ sourceId, failedOnly }) { fake.calls.push(failedOnly ? ['retry', sourceId] : sourceId); return fake.wait ? new Promise(resolve => { fake.finish = resolve; }) : { summary }; },
+    backupCancel() { fake.calls.push('cancel'); fake.finish({ summary: { ...summary, interrupted: true } }); },
+  };
+  window.confirm = () => true;
+}
+
+async function review(browser, lang) {
+  const page = await browser.newPage({ viewport: { width: 1040, height: 640 } });
+  page.setDefaultTimeout(3000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.stack));
+  await page.addInitScript(preload, lang);
+  await page.goto(pathToFileURL(path.resolve(__dirname, '../src/renderer/index.html')).href);
+  await page.evaluate(() => document.fonts.ready);
+  const en = lang === 'en';
+  const check = (value, msg) => { if (!value) errors.push(msg); };
+  const label = () => page.locator('#progLabel').getAttribute('title');
+  check(await page.locator('.meta span').first().evaluate(el => el.title === fake.filename && el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis'), 'filename');
+  await page.evaluate(() => fake.dbEvent({ type: 'scan_error', operation: 'hash', path: fake.root + '/' + fake.filename, code: 'EACCES' }));
+  check(await page.locator('#logBox').evaluate(el => el.textContent.includes(fake.root + '/' + fake.filename + ' EACCES')), 'missing rebuild scan error details');
+  await page.click('[data-tab=sources]');
+  const inspect = async () => {
+    const layout = await page.evaluate(() => {
+      const issues = [];
+      const tab = document.querySelector('#tab-sources');
+      if (tab.scrollWidth > tab.clientWidth || [...tab.querySelectorAll('.src-num')].some(el => el.scrollWidth > el.clientWidth)) issues.push('overflow');
+      if (document.documentElement.lang === 'en' && /[一-鿿]/.test(tab.innerText)) issues.push('untranslated source text');
+      for (const group of document.querySelectorAll('#tab-sources .actions, .act-cell, #tab-sources .pathbox')) {
+        const buttons = [...group.querySelectorAll('button')];
+        const first = buttons[0].getBoundingClientRect();
+        for (const button of buttons) {
+          const r = button.getBoundingClientRect();
+          if (r.y !== first.y || r.height !== first.height || r.right > innerWidth || button.scrollWidth > button.clientWidth) issues.push(button.innerText + ':' + r.width + '/' + button.scrollWidth);
+          if (document.documentElement.lang === 'en' && /[一-鿿]/.test(button.innerText)) issues.push(button.innerText);
+        }
+      }
+      for (const el of document.querySelectorAll('#tab-sources [data-dest-path], #srcBody .src-name, #srcBody .src-sub span:last-child')) {
+        if (!el.clientWidth || el.scrollWidth <= el.clientWidth || el.title !== el.textContent || getComputedStyle(el).textOverflow !== 'ellipsis') issues.push('path:' + el.clientWidth);
+      }
+      const rows = [...document.querySelectorAll('.act-cell')].map(row => [...row.children].map(el => [el.offsetLeft, el.offsetWidth]));
+      if (rows.length !== 2 || JSON.stringify(rows[0]) !== JSON.stringify(rows[1])) issues.push('row alignment');
+      return issues;
+    });
+    errors.push(...layout);
+  };
+  await inspect();
+  for (const mode of ['quick', 'full']) {
+    await page.evaluate(mode => { fake.result = mode === 'full' ? { checked: 6, total: 6, missing: 3, missingFiles: 1, sizeMismatch: 1, hashMismatch: 1, noBaseline: 1, permissionDenied: 1, unknown: 1 } : { checked: 1, total: 2, offline: true }; }, mode);
+    await page.click('#btnVerify');
+    check(await page.locator('#verifyDialog button').evaluateAll(buttons => {
+      const first = buttons[0].getBoundingClientRect();
+      return buttons.every(el => el.getBoundingClientRect().y === first.y && el.offsetHeight === first.height && el.scrollWidth <= el.clientWidth);
+    }), 'dialog alignment');
+    await page.click('#verifyDialog [value=' + mode + ']');
+    await page.waitForFunction(full => fake.calls.at(-1) === full, mode === 'full');
+    const text = await label();
+    console.log(lang, mode, text);
+    const expected = mode === 'quick' ? (en ? ['Incomplete', 'Not mounted'] : ['未完成', '未連接']) : (en ? ['Partially complete', 'Missing 1', 'Hash mismatch 1', 'No baseline 1', 'Permission denied 1', 'Unknown errors 1'] : ['部分完成', '遺失 1', '內容不符 1', '無比對基準 1', '權限不足 1', '無法檢查 1']);
+    check(expected.every(s => text.includes(s)), 'verify ' + mode);
+  }
+  await page.evaluate(async () => { fake.result = { checked: 2, total: 2, aborted: true }; await runVerification(true); });
+  check((await label()).includes(en ? 'Incomplete' : '未完成'), 'abort');
+  await page.evaluate(async () => { fake.error = true; await runVerification(false); });
+  check(await label() === (en ? 'Verification failed' : '驗證失敗'), 'verify error');
+  await page.click('#btnOneShot');
+  check(await label() === (en ? 'Backup failed' : '備份失敗'), 'one-shot error');
+  await page.click('#btnRetryFailed');
+  check((await page.locator('#logBox').textContent()).includes('mock retry'), 'retry error not reported');
+  await page.evaluate(() => { fake.calls = []; fake.error = false; });
+  await page.click('#btnOneShot');
+  check(await page.evaluate(() => fake.calls.shift() === fake.root), 'one shot');
+  await page.evaluate(() => { fake.wait = true; });
+  await page.click('#btnStartBackup');
+  await page.click('#btnStartBackup');
+  check(await label() === (en ? 'Incomplete' : '未完成'), 'cancel');
+  await page.evaluate(() => { fake.wait = false; });
+  await page.click('#btnRetryFailed');
+  assert.deepEqual(await page.evaluate(() => fake.calls), [1, 'cancel', ['retry', 1]]);
+  await inspect();
+  await page.evaluate(() => {
+    window.api.db.rebuild = () => new Promise(resolve => { fake.finish = () => resolve({ aborted: true }); });
+  });
+  await page.click('[data-tab=settings]');
+  await page.click('#btnDbRebuild');
+  await inspect();
+  await page.click('#btnStartBackup');
+  check((await label()).includes(en ? 'Index rebuild cancelled' : '索引重建已取消'), 'rebuild cancel');
+  await page.evaluate(async () => {
+    window.api.db.rebuild = () => ({ done: 1, total: 2, failed: 1 });
+    await rebuildIndex(true);
+  });
+  check((await label()).includes(en ? 'partially complete' : '部分完成'), 'partial rebuild');
+  await page.evaluate(async () => {
+    window.api.db.rebuild = () => { throw Error(fake.root); };
+    await rebuildIndex(true);
+  });
+  check(await page.locator('#progLabel').evaluate(el => el.title === el.textContent && el.title.includes(fake.root) && el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis'), 'rebuild error tooltip');
+  await page.click('[data-tab=dup]');
+  await page.evaluate(async () => {
+    window.api.duplicates.list = () => [{ groupId: 7, kind: 'exact', assets: [1, 2].map(id => ({ id, filename: fake.filename, source_path: fake.root + '/' + fake.filename })) }];
+    await loadDups();
+    window.api.duplicates.list = () => [];
+    window.api.duplicates.scan = () => new Promise(resolve => { fake.finish = () => resolve({ cancelled: true }); });
+  });
+  const dupLayout = () => page.locator('#tab-dup .actions button').evaluateAll(buttons => {
+    const first = buttons[0].getBoundingClientRect();
+    return buttons.every(el => el.getBoundingClientRect().y === first.y && el.offsetHeight === first.height && el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth);
+  });
+  check(await dupLayout(), 'duplicate buttons');
+  await page.click('#btnDupScan');
+  check(await dupLayout(), 'duplicate cancel button');
+  await page.click('#btnDupScan');
+  check((await page.locator('#dupProgress').textContent()).includes(en ? 'Previous groups kept' : '保留原有群組'), 'duplicate cancel');
+  check(await page.locator('.dup-item .nm').evaluateAll(items => items.length === 2 && items.every(el => el.title === fake.filename && el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis')), 'duplicate filenames');
+  await page.click('[data-tab=dash]');
+  check(await page.evaluate(() => {
+    const box = document.querySelector('#tab-dash .content');
+    return box.scrollWidth <= box.clientWidth && [...box.querySelectorAll('#dashSpaceNote, [data-dest-path], .src-sub')].every(el =>
+      el.title === el.textContent && el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis');
+  }), 'dashboard overflow or tooltip');
+  await page.setViewportSize({ width: 1181, height: 640 });
+  await page.click('[data-tab=sources]');
+  await inspect();
+  console.log(lang, errors.length ? [...new Set(errors)] : 'PASS');
+  if (errors.length) process.exitCode = 1;
+  await page.close();
+}
+
+(async () => {
+  const browser = await chromium.launch({ headless: true, channel: process.env.CHROME_CHANNEL || 'chrome' });
+  try { for (const lang of ['zh', 'en']) await review(browser, lang); }
+  finally { await browser.close(); }
+})().catch(err => { console.error(err); process.exitCode = 1; });

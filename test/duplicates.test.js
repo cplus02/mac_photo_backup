@@ -54,6 +54,47 @@ async function setup() {
 const idsOf = (group) => group.ids;
 const inAnyGroup = (groups, id) => groups.some((g) => g.ids.includes(id));
 
+test('Photos 從備份補算，缺檔即使有舊 hash 也不入組，尺寸取自實體檔', async (t) => {
+  const { dir, assets } = await setup();
+  t.after(() => cleanup(dir));
+  const photo = (a) => ({ id: a.id, source_path: `photos://${a.id}`, dest_path: a.source_path });
+  const sha256 = await sha256File(assets[0].source_path);
+  const seen = [];
+  const result = await detectDuplicates([
+    { ...photo(assets[5]), sha256, phash2: 'a'.repeat(16) },
+    assets[0], photo(assets[1]), photo(assets[2]), photo(assets[4]),
+    { id: 7, source_path: 'photos://7', sha256 },
+  ], { threshold: 6, onHash: (entry) => seen.push(entry) });
+  assert.deepEqual(result.groups.map(idsOf), [[1, 2, 3]]);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.cancelled, false);
+  assert.ok(seen.some((e) => e.id === 2 && e.sha256 === sha256));
+  assert.ok(seen.some((e) => e.id === 3 && e.phash2));
+  assert.equal(result.groups[0].files[1].source_path, 'photos://2');
+});
+
+test('大量快取候選比較中可接收非同步取消，標記結果不可覆蓋完整群組', async () => {
+  const assets = Array.from({ length: 150 }, (_, id) => ({
+    id, sha256: String(id), phash2: 'a'.repeat(16), width: 100, height: 100,
+  }));
+  const controller = new AbortController();
+  const result = await detectDuplicates(assets, {
+    signal: controller.signal,
+    onProgress: ({ phase, done }) => {
+      if (phase === 'phash' && done === assets.length) setImmediate(() => controller.abort());
+    },
+  });
+  assert.equal(result.cancelled, true);
+});
+
+test('缺檔後的相似組保留最大距離，含已連通成員之間的邊', async () => {
+  const assets = ['0', '1', '6'].map((digit, id) => ({
+    id, sha256: String(id), phash2: digit.padStart(16, '0'), width: 100, height: 100,
+  }));
+  const result = await detectDuplicates([{ id: 9, source_path: 'photos://9' }, ...assets]);
+  assert.equal(result.groups[0].distance, 3);
+});
+
 test('hamming 計算 64-bit hex 距離', () => {
   assert.equal(hamming('0000000000000000', '0000000000000000'), 0);
   assert.equal(hamming('0000000000000000', '0000000000000001'), 1);

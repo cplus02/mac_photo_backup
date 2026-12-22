@@ -8,7 +8,11 @@ const fsutil = require('../core/fsutil');
 
 const { openIndex } = require('../core/indexdb');
 const { scanWithMeta } = require('../core/scanner');
-const { runBackup, runBackupLanes } = require('../core/backup');
+const { runBackupLanes } = require('../core/backup');
+const { exportIndex, importIndex } = require('../core/index-transfer');
+const { createDeletionService } = require('./services/deletion');
+const { collectPhotosInput, withPhotosDownloads } = require('./services/photos-input');
+const { createJobs } = require('./services/jobs');
 const volume = require('../core/volume');
 const { DEFAULT_TEMPLATE, TEMPLATES, TOKENS, KIND_LABEL, normalizeTemplate } = require('../core/rule');
 
@@ -34,7 +38,31 @@ let db = null;
 function lazy(mod) {
   return require('../core/' + mod);
 }
-let activeJob = null; // { controller, kind: 'scan'|'backup' }
+const jobs = createJobs();
+
+function activateTarget(settings = getSettings()) {
+  db.activateTarget(settings.backupRoot, settings.backupVolumeUUID);
+  return settings;
+}
+
+function runJob(kind, work, onWait) {
+  return jobs.run(kind, signal => work(signal, activateTarget()), onWait);
+}
+
+function events(channel, extra = {}) {
+  let last = 0, previous;
+  return evt => {
+    if (['progress', 'collecting', 'registering'].includes(evt.type)) {
+      const now = Date.now();
+      const done = evt.copy?.done ?? evt.described ?? evt.checked ?? evt.done;
+      const total = evt.copy?.total ?? evt.total;
+      if (previous === evt.type && now - last < 100 && !(total != null && done === total)) return;
+      previous = evt.type;
+      last = now;
+    }
+    send(channel, { ...extra, ...evt });
+  };
+}
 
 function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -45,8 +73,15 @@ function getSettings() {
 }
 
 function patchSettings(patch) {
-  const next = { ...getSettings(), ...patch };
+  const current = getSettings();
+  const next = { ...current, ...patch };
+  if (next.backupRoot !== current.backupRoot && !('backupVolumeUUID' in patch)) next.backupVolumeUUID = null;
   if (patch && 'ruleTemplate' in patch) next.ruleTemplate = normalizeTemplate(patch.ruleTemplate);
+  if (next.backupRoot !== current.backupRoot || next.backupVolumeUUID !== current.backupVolumeUUID) {
+    jobs.assertIdle();
+    activateTarget(next);
+    next.lastVerifyAt = null;
+  }
   db.setSetting('settings', next);
   return next;
 }
@@ -167,7 +202,7 @@ app.setAboutPanelOptions({
 
 app.whenReady().then(async () => {
   await initDb();
-  await cleanupStaging(); // 上次中斷留下的匯出暫存（圖庫已下載原圖，可直接清）
+  activateTarget();
   // 臨時來源：碟拔掉超過 7 天就自動移除（含其索引資料）
   const pruned = db.pruneTemporarySources({ pathExists: (p) => (fsutil.existsSync ? fsutil.existsSync(p) : true) });
   if (pruned.length) send('scan:event', { type: 'pruned', removed: pruned.length, paths: pruned.map((r) => r.path).slice(0, 5) });
@@ -268,12 +303,11 @@ ipcMain.handle('sources:add', async (_e, { kind = 'folder', path: srcPath, label
   if (!st || !st.isDirectory()) throw new Error('資料夾不存在');
   const row = db.upsertSource({ kind, path: srcPath, label: label || path.basename(srcPath), temporary });
   // 加入後立刻在背景掃描登記，照片才會出現在瀏覽頁（狀態 pending）
-  setTimeout(() => {
-    scanInBackground(row.id).catch(() => {});
-  }, 50);
+  scheduleScan(row);
   return row;
 });
 ipcMain.handle('sources:remove', (_e, id) => {
+  jobs.assertIdle();
   db.removeSource(id);
   return true;
 });
@@ -286,13 +320,18 @@ ipcMain.handle('sources:setEnabled', (_e, { id, enabled }) => {
 ipcMain.handle('target:check', async (_e, { root, uuid, waitMs } = {}) => {
   const settings = getSettings();
   const target = root ?? settings.backupRoot;
-  const vol = uuid ?? settings.backupVolumeUUID;
+  const vol = uuid ?? (target === settings.backupRoot ? settings.backupVolumeUUID : null);
   const wait = waitMs === undefined ? settings.targetCheckWaitMs : waitMs;
   const result = await volume.waitForTarget(target, vol, {
     timeoutMs: Math.max(0, Number(wait) || 0),
     intervalMs: 500,
     onAttempt: (info) => send('target:event', { type: 'checking', target, attempt: info.attempt, reason: info.result.reason }),
   });
+  // 離線選取的目標重新連線後，恢復此卷宗的索引；舊輪詢不得覆蓋新設定。
+  if (result.ok && result.info?.uuid && !vol && !jobs.busy && target === settings.backupRoot) {
+    const current = getSettings();
+    if (current.backupRoot === target && !current.backupVolumeUUID) patchSettings({ backupVolumeUUID: result.info.uuid });
+  }
   return result;
 });
 ipcMain.handle('volumes:list', async () => {
@@ -310,58 +349,35 @@ ipcMain.handle('volumes:list', async () => {
 });
 
 // ---------- 掃描 ----------
-ipcMain.handle('scan:start', async (_e, { sourceId }) => {
-  if (activeJob) throw new Error('已有進行中的工作');
-  const source = db.getSource(sourceId);
-  if (!source) throw new Error('找不到來源');
-  const settings = getSettings();
-  const controller = new AbortController();
-  activeJob = { controller, kind: 'scan' };
-  try {
-    const input = await collectInput(source, {
-      signal: controller.signal,
-      onEvent: (evt) => send('scan:event', evt),
-    });
-    const registered = await registerAssets(source, [...input.available, ...input.downloads], (evt) => send('scan:event', evt));
-    db.touchSourceScan(sourceId);
-    send('scan:event', { type: 'done', sourceId, total: registered.total, registered: registered.total });
-    return { total: registered.total, available: input.available.length, missing: input.downloads.length };
-  } finally {
-    activeJob = null;
-  }
-});
+ipcMain.handle('scan:start', (_e, { sourceId }) => scanSource(sourceId));
 
-// ---------- 備份 ----------
-ipcMain.handle('backup:start', async (_e, { sourceId, dryRun = false, template }) => {
-  // 剛加入來源會觸發背景掃描：這裡等它做完再開始備份，而不是丟「已有進行中的工作」
-  if (activeJob && activeJob.kind === 'scan' && activeJob.done) {
-    send('backup:event', { type: 'waiting_scan' });
-    await activeJob.done.catch(() => {});
-  }
-  if (activeJob) throw new Error('已有進行中的工作');
-  const source = db.getSource(sourceId);
-  if (!source) throw new Error('找不到來源');
-  const settings = getSettings();
-  const controller = new AbortController();
-  activeJob = { controller, kind: 'backup' };
-
-  try {
-    // 目標目錄不得位於來源資料夾內（避免遞迴複製）
+function startBackup({ sourceId, dryRun = false, template, path: dir, failedOnly = false }, oneshot) {
+  return runJob('backup', async (signal, settings) => {
+    let source;
+    if (oneshot) {
+      if (!dir) throw new Error('沒有指定資料夾');
+      const st = await fsp.stat(dir).catch(() => null);
+      if (!st?.isDirectory()) throw new Error('資料夾不存在');
+      signal.throwIfAborted();
+      source = { ...db.getOrCreateHiddenSource(), kind: 'folder', path: dir, label: path.basename(dir) };
+    } else source = db.getSource(sourceId);
+    if (!source) throw new Error('找不到來源');
     if (source.kind === 'folder' && volume.isInside(path.resolve(source.path), path.resolve(settings.backupRoot))) {
       throw new Error('備份目標不可位於來源資料夾內，請在設定頁改成其他位置');
     }
-
-    // 外接碟可能比 App 慢上線：這裡「只定義等待函式」，真正等待發生在複製 lane 開始前，
-    // 因此下載缺圖可以先跑（下載先行、複製等碟）。
+    sourceId = source.id;
+    const failed = !oneshot && failedOnly ? new Set(db.listFailed(sourceId).map(row => row.source_path)) : null;
+    if (failed?.size === 0) return { summary: { total: 0, copied: 0, skipped: 0, failed: 0 } };
+    const onEvent = events('backup:event', { sourceId, oneshot });
     let targetResult = null;
     const ensureTarget = async () => {
-      send('backup:event', { type: 'waiting_target', root: settings.backupRoot });
+      onEvent({ type: 'waiting_target', root: settings.backupRoot });
       const res = await volume.waitForTarget(settings.backupRoot, settings.backupVolumeUUID, {
-        timeoutMs: settings.targetWaitMs || 60000,
+        timeoutMs: settings.targetWaitMs ?? 60000,
         intervalMs: 1000,
-        signal: controller.signal,
+        signal,
         onAttempt: (info) =>
-          send('backup:event', {
+          onEvent({
             type: 'target_waiting',
             attempt: info.attempt,
             elapsedMs: info.elapsedMs,
@@ -370,87 +386,60 @@ ipcMain.handle('backup:start', async (_e, { sourceId, dryRun = false, template }
           }),
       });
       targetResult = res;
+      // 雙軌會以實際 UUID 投影；首次確認卷宗後保留同一身分，下一次作業才不會投影回空 UUID。
+      if (res.ok && !signal.aborted && !dryRun && !settings.backupVolumeUUID && res.info?.uuid) {
+        db.setSetting('settings', { ...getSettings(), backupVolumeUUID: res.info.uuid, lastVerifyAt: null });
+      }
       return res;
     };
-    send('backup:event', { type: 'scan', sourceId });
-    const input = await collectInput(source, {
-      signal: controller.signal,
-      onEvent: (evt) => send('backup:event', evt),
+    onEvent({ type: 'scan' });
+    const scan = scanOptions(signal, onEvent);
+    const input = await collectInput(source, scan, settings);
+    if (failed) {
+      const selected = item => failed.has(item.path);
+      input.available = input.available.filter(selected);
+      input.downloads = input.downloads.filter(selected).map(item =>
+        failed.has(item.path + '#video') ? item : { ...item, skipCompanion: true });
+    }
+    if (oneshot && !dryRun) await registerAssets(source, input.available, scan);
+    if (signal.aborted) return { summary: { interrupted: true, total: 0 } };
+    if (!oneshot && !dryRun) db.touchSourceScan(sourceId);
+    const downloadErrors = new Map();
+    const includeVideos = settings.includeVideos !== false;
+    const run = downloadFn => runBackupLanes({
+      db, source, assets: input.available, downloads: input.downloads, scanErrors: scan.scanErrors,
+      onlyPending: !oneshot, downloadFn, downloadConcurrency: 1, queueLimit: 40,
+      root: settings.backupRoot, expectedVolumeUuid: settings.backupVolumeUUID,
+      template: normalizeTemplate(template || settings.ruleTemplate), signal, dryRun, ensureTarget,
+      onEvent: evt => {
+        // Photos 服務已送出含 UUID 與實際原因的事件，不重送 lane 的通用訊息。
+        if (evt.type !== 'download' && evt.type !== 'download_error') onEvent(evt);
+      },
     });
-    db.touchSourceScan(sourceId);
-
-    // 下載 lane：缺圖用 AppleScript 匯出，完成後立刻排進複製 lane（與既有照片同時進行）
-    const downloadErrors = new Map(); // 失敗原因統計，備份結束時彙總給使用者看
-    const downloadFn = async (item) => {
-      if (item.filePath) return item;
-      const itemDir = path.join(stagingDir(), item.uuid);
-      const res = await lazy('applescript').exportWithRetry({
-        uuid: item.uuid,
-        destDir: itemDir,
-        onRetry: async (info) => {
-          send('backup:event', {
-            type: 'download_retry',
-            sourceId,
-            uuid: item.uuid,
-            attempt: info.attempt,
-            of: info.of,
-            error: info.error,
-          });
-          // 清掉上一次逾時留下的半成品，免得挑到不完整的檔案
-          await fsp.rm(itemDir, { recursive: true, force: true }).catch(() => {});
-        },
-      });
-      if (!res.ok || !res.path) {
-        const reason = res.error || 'unknown';
-        downloadErrors.set(reason, (downloadErrors.get(reason) || 0) + 1);
-        send('backup:event', { type: 'download_error', sourceId, uuid: item.uuid, error: reason });
-        return null;
-      }
-      send('backup:event', { type: 'download', sourceId, uuid: item.uuid, file: res.path });
-      return assetFromDownload(item, res.path);
-    };
-
-    const summary = await runBackupLanes({
-      db,
-      source,
-      assets: input.available,
-      downloads: input.downloads,
-      // 已備份的交給「驗證備份」巡檢；備份只跑還處理的，不重掃整庫（否則每次都要重確認兩萬多筆）
-      onlyPending: true,
-      downloadFn,
-      downloadConcurrency: 1, // AppleScript 驅動 Photos 一次一張，避免搶同一個 App
-      queueLimit: 40,
-      root: settings.backupRoot,
-      expectedVolumeUuid: settings.backupVolumeUUID,
-      template: normalizeTemplate(template || settings.ruleTemplate),
-      signal: controller.signal,
-      dryRun,
-      ensureTarget,
-      onEvent: (evt) => send('backup:event', evt),
-    });
+    let summary;
+    if (input.downloads.length && !dryRun) {
+      const donePaths = db.doneSourcePaths(sourceId);
+      summary = await withPhotosDownloads({
+        userData: app.getPath('userData'), pictures: app.getPath(isIsolatedProfile ? 'userData' : 'pictures'),
+        sourceId, onEvent, includeVideos, downloadErrors, donePaths,
+      }, download => run(item => {
+        // lane 已按來源版本判定需要下載，舊路徑只用於避免重送同次匯出的伴隨影片。
+        donePaths.delete(item.path);
+        return download(item);
+      }));
+    } else summary = await run();
     if (downloadErrors.size) {
       const byReason = [...downloadErrors].map(([reason, count]) => ({ reason, count }));
-      send('backup:event', {
-        type: 'download_summary',
-        sourceId,
-        total: byReason.reduce((sum, r) => sum + r.count, 0),
-        byReason,
-      });
+      onEvent({ type: 'download_summary', total: byReason.reduce((sum, r) => sum + r.count, 0), byReason });
     }
-    // Live Photo：把 MOV 併回照片（只算一張），並記錄關聯
-    if (!dryRun) await linkLivePhotos(source, [...input.available, ...input.downloads]);
-    if (!dryRun) await cleanupStaging();
-    return { summary, volumeUuid: targetResult?.info?.uuid || null, includedVideos: settings.includeVideos !== false };
-  } finally {
-    activeJob = null;
-  }
-});
+    if (!dryRun && !signal.aborted) await linkLivePhotos(source, [...input.available, ...input.downloads]);
+    return { summary, volumeUuid: targetResult?.info?.uuid || null, includedVideos: includeVideos, folder: dir };
+  }, () => send('backup:event', { type: 'waiting_scan', oneshot }));
+}
 
-ipcMain.handle('backup:cancel', () => {
-  if (!activeJob) return false;
-  activeJob.controller.abort();
-  return true;
-});
+ipcMain.handle('backup:start', (_e, opts) => startBackup(opts, false));
+ipcMain.handle('backup:oneshot', (_e, opts = {}) => startBackup(opts, true));
+ipcMain.handle('backup:cancel', () => jobs.cancel());
 
 // ---------- Index / 瀏覽 ----------
 ipcMain.handle('assets:list', (_e, filter) => db.listAssets(filter || {}));
@@ -492,58 +481,35 @@ async function linkLivePhotos(source, assets) {
 }
 
 /* ---------- 驗證備份：目標檔案被手動刪除 ---------- */
-let verifying = false;
-async function runVerify({ silent = false } = {}) {
-  if (verifying) return { skipped: true };
-  verifying = true;
-  try {
-    const settings = getSettings();
-    // 只驗證「目前備份根目錄」底下的紀錄：外接碟沒接或換過碟時，
-    // 才不會把另一顆碟的紀錄全部誤判成遺失（那會把整庫打回待備份）。
+function runVerify({ full = false } = {}, silent = false) {
+  return runJob('verify', async (signal, settings) => {
+    const root = settings.backupRoot;
+    const target = await volume.checkTarget(root, settings.backupVolumeUUID);
+    if (!target.ok) {
+      if (silent) return { offline: true };
+      const reason = target.reason === 'uuid_mismatch' ? '接到的不是原本那顆備份碟' : '找不到可用的備份碟';
+      throw new Error(reason + '：' + root + ' — 請先接上備份碟再驗證');
+    }
+    if (signal.aborted) return { aborted: true };
     const res = await lazy('verify').verifyBackup({
-      db,
-      root: settings.backupRoot || null,
-      onEvent: (evt) => send('verify:event', evt),
+      db, root, mode: full === true ? 'full' : 'quick', signal, onEvent: events('verify:event'),
     });
-    patchSettings({ lastVerifyAt: Date.now() });
+    if (!signal.aborted && !res.offline && !res.aborted && !res.skipped && !(res.checked < res.total)) {
+      patchSettings({ lastVerifyAt: Date.now() });
+    }
     if (!silent && res.missing > 0) send('backup:event', { type: 'verify', ...res });
     return res;
-  } finally {
-    verifying = false;
-  }
+  });
 }
 
-ipcMain.handle('backup:verify', async () => {
-  if (activeJob) throw new Error('有工作進行中，請等它結束再驗證備份');
-  const settings = getSettings();
-  if (!settings.backupRoot) throw new Error('還沒有設定備份目標，無法驗證備份');
-  // 目標不在（外接碟沒接、UUID 不符）就別開始：否則每個 dest_path 都 stat 失敗，整庫會被判成遺失
-  const target = await volume.checkTarget(settings.backupRoot, settings.backupVolumeUUID);
-  if (!target.ok) {
-    const why =
-      target.reason === 'not_mounted'
-        ? '找不到備份碟'
-        : target.reason === 'uuid_mismatch'
-          ? '接到的不是原本那顆備份碟'
-          : '無法使用（' + target.reason + '）';
-    throw new Error('備份目標' + why + '：' + settings.backupRoot + ' — 請先接上備份碟再驗證');
-  }
-  return runVerify({ silent: false });
-});
-
-// App 啟動後在背景驗證一次（目標可用才做，避免外接碟沒插時全部誤判）
-app.whenReady().then(async () => {
+ipcMain.handle('backup:verify', (_e, opts) => runVerify(opts));
+app.whenReady().then(() => {
   setTimeout(async () => {
+    if (!db || jobs.busy || Date.now() - getSettings().lastVerifyAt < 3600000) return;
     try {
-      const settings = getSettings();
-      // 每小時最多背景驗證一次，避免每次開 App 都掃一遍
-      if (settings.lastVerifyAt && Date.now() - settings.lastVerifyAt < 3600 * 1000) return;
-      const target = await volume.checkTarget(settings.backupRoot, settings.backupVolumeUUID);
-      if (!target.ok) return;
-      const res = await runVerify({ silent: true });
-      if (res && res.missing) send('verify:event', { type: 'done', ...res });
-    } catch {
-      /* 背景驗證失敗不影響使用 */
+      await runVerify({}, true);
+    } catch (error) {
+      send('verify:event', { type: 'error', message: error.message });
     }
   }, 4000);
 });
@@ -560,79 +526,22 @@ ipcMain.handle('assets:batch', async (_e, { ids, action } = {}) => {
     for (const id of list) db.setDupMarked(id, action === 'dupMark');
     return { updated: list.length };
   }
-  if (action === 'trash') {
-    const settings = getSettings();
-    const root = path.resolve(settings.backupRoot || '');
-    const out = { deleted: 0, blocked: 0, missing: 0 };
-    for (const asset of db.listByIds(list)) {
-      if (!asset.dest_path) {
-        out.blocked += 1;
-        continue;
-      }
-      const target = path.resolve(asset.dest_path);
-      if (!root || !volume.isInside(root, target)) {
-        out.blocked += 1;
-        continue;
-      }
-      try {
-        await shell.trashItem(target);
-        out.deleted += 1;
-        db.markPendingByDestPath(target);
-        db.removeDuplicateAssets([asset.id]);
-      } catch (err) {
-        if (err.code === 'ENOENT') {
-          out.missing += 1;
-          db.markPendingByDestPath(target);
-          db.removeDuplicateAssets([asset.id]);
-        } else {
-          out.blocked += 1;
-        }
-      }
-    }
-    return out;
-  }
+  if (action === 'trash') return runJob('delete', (_signal, settings) => deletion(settings).batch({ ids: list }));
   return { updated: 0 };
 });
 
-/* ---------- 重複組「保留哪張」 ---------- */
-ipcMain.handle('duplicates:apply', async (_e, { keepId, deleteIds } = {}) => {
-  const settings = getSettings();
-  const root = path.resolve(settings.backupRoot || '');
-  const out = { deleted: 0, blocked: 0, missing: 0, kept: keepId || null };
-  if (keepId) db.setDuplicateDecision(keepId, 'keep');
-  for (const id of deleteIds || []) {
-    const asset = db.getAsset(id);
-    if (!asset) continue;
-    db.setDuplicateDecision(id, 'drop');
-    if (!asset.dest_path) {
-      out.blocked += 1;
-      continue;
-    }
-    const target = path.resolve(asset.dest_path);
-    if (!root || !volume.isInside(root, target)) {
-      out.blocked += 1;
-      continue;
-    }
-    try {
-      await shell.trashItem(target);
-      out.deleted += 1;
-      db.markPendingByDestPath(target);
-      db.removeDuplicateAssets([id]);
-    } catch (err) {
-      if (err.code === 'ENOENT') {
-        out.missing += 1;
-        db.markPendingByDestPath(target);
-        db.removeDuplicateAssets([id]);
-      } else {
-        out.blocked += 1;
-      }
-    }
-  }
-  return out;
-});
+function deletion(settings) {
+  return createDeletionService({ db, root: settings.backupRoot, expectedUuid: settings.backupVolumeUUID,
+    trashItem: file => shell.trashItem(file) });
+}
+
+ipcMain.handle('duplicates:apply', (_e, { keepId, deleteIds, groupId } = {}) =>
+  runJob('delete', (_signal, settings) => deletion(settings).apply({ keepId, deleteIds, groupId })));
+ipcMain.handle('duplicates:delete', (_e, { assetIds } = {}) =>
+  runJob('delete', (_signal, settings) => deletion(settings).remove({ assetIds })));
 
 /* ---------- 失敗重試 ---------- */
-ipcMain.handle('assets:retryFailed', () => db.retryFailed());
+ipcMain.handle('assets:retryFailed', () => runJob('retry', () => db.retryFailed()));
 ipcMain.handle('assets:failed', (_e, sourceId) => db.listFailed(sourceId || null).length);
 
 /* ---------- 快取清理 ---------- */
@@ -693,151 +602,44 @@ ipcMain.handle('danger:info', async () => {
   };
 });
 
-async function backupIndexFile(tag = 'before-danger') {
-  const live = path.join(app.getPath('userData'), 'index.db');
-  if (!(await fsutil.exists(live))) return null;
-  db.checkpoint();
-  const out = live + '.' + tag + '-' + Date.now();
-  await fsp.copyFile(live, out).catch(() => {});
-  return out;
+function backupIndexFile(tag) {
+  const out = path.join(app.getPath('userData'), 'index.db.' + tag + '-' + Date.now());
+  return exportIndex(db, out).path;
 }
 
-ipcMain.handle('danger:clearBackup', async (_e, { mode = 'trash' } = {}) => {
-  if (activeJob) throw new Error('有工作進行中，請先取消或等它結束');
-  const doneCount = db.listDone().length;
-  if (!doneCount) return { empty: true, files: 0, bytes: 0, removedDirs: 0, failed: 0 };
-  const settings = getSettings();
-  const dbBackup = await backupIndexFile('before-clear');
-  const controller = new AbortController();
-  activeJob = { controller, kind: 'cleanup' };
-  try {
-    const remove = mode === 'permanent' ? (target) => fsp.unlink(target) : (target) => shell.trashItem(target);
-    const res = await lazy('cleanup').clearBackupData({
-      db,
-      root: settings.backupRoot,
-      deleteFn: remove,
-      signal: controller.signal,
-      onEvent: (evt) => send('danger:event', evt),
-    });
+ipcMain.handle('danger:clearBackup', (_e, { mode = 'trash' } = {}) =>
+  runJob('cleanup', async (signal, settings) => {
+    if (!db.listDone().length) return { empty: true, files: 0, bytes: 0, removedDirs: 0, failed: 0 };
+    const dbBackup = backupIndexFile('before-clear');
+    const res = await deletion(settings).clear({ mode, signal, onEvent: events('danger:event') });
     thumbCacheClear();
     return { ...res, dbBackup };
-  } finally {
-    activeJob = null;
-  }
-});
+  }));
 
 function thumbCacheClear() {
   thumbJobs.clear();
   previewJobs.clear();
 }
 
-ipcMain.handle('danger:resetDb', async (_e, { full = false, mode = 'trash' } = {}) => {
-  if (activeJob) throw new Error('有工作進行中，請先取消或等它結束');
-  const dbBackup = await backupIndexFile('before-reset');
-  let cleared = null;
-  if (full) {
-    // 完整重置＝乾淨重來：先清掉備份目標裡的檔案（可選垃圾桶／永久刪除），再刪索引與設定
-    const settings = getSettings();
-    const remove = mode === 'permanent' ? (target) => fsp.unlink(target) : (target) => shell.trashItem(target);
-    const controller = new AbortController();
-    activeJob = { controller, kind: 'cleanup' };
-    try {
-      cleared = await lazy('cleanup').clearBackupData({
-        db,
-        root: settings.backupRoot,
-        deleteFn: remove,
-        signal: controller.signal,
-        onEvent: (evt) => send('danger:event', evt),
-      });
-    } finally {
-      activeJob = null;
-    }
-  }
-  if (full) {
-    // 完整重置：連來源與設定一起清（保留備份目標？不保留，回到預設）
-    const live = path.join(app.getPath('userData'), 'index.db');
-    db.checkpoint();
-    db.close();
-    for (const suffix of ['', '-wal', '-shm']) await fsp.rm(live + suffix, { force: true }).catch(() => {});
-    db = openIndex(live);
+ipcMain.handle('danger:resetDb', (_e, { full = false, mode = 'trash' } = {}) =>
+  runJob('reset', async (signal, settings) => {
+    const dbBackup = backupIndexFile('before-reset');
+    const cleared = full ? await deletion(settings).clearForReset({ mode, signal, onEvent: events('danger:event') }) : null;
+    signal.throwIfAborted();
+    const before = db.resetData({ keepSources: false, keepSettings: !full });
+    activateTarget();
     thumbCacheClear();
-    return { full: true, assets: 0, sources: 0, dbBackup, cleared };
-  }
-  const before = db.resetData({ keepSources: false, keepSettings: true });
-  thumbCacheClear();
-  return { full: false, ...before, assets: 0, sources: 0, dbBackup };
-});
-
-
-/* ---------- 單次備份（不建立可見來源） ---------- */
-ipcMain.handle('backup:oneshot', async (_e, { path: dir, dryRun = false } = {}) => {
-  if (activeJob) throw new Error('已有進行中的工作，請等它結束');
-  if (!dir) throw new Error('沒有指定資料夾');
-  const st = await fsp.stat(dir).catch(() => null);
-  if (!st || !st.isDirectory()) throw new Error('資料夾不存在');
-  const settings = getSettings();
-  const hidden = db.getOrCreateHiddenSource();
-  const source = { ...hidden, path: dir, label: path.basename(dir) };
-  const controller = new AbortController();
-  activeJob = { controller, kind: 'backup' };
-  try {
-    send('backup:event', { type: 'scan', sourceId: hidden.id, oneshot: true });
-    const scanned = await collectFolderAssets(source, {
-      signal: controller.signal,
-      onEvent: (evt) => send('backup:event', { ...evt, oneshot: true }),
-    });
-    const includeVideos = settings.includeVideos !== false;
-    const assets = includeVideos ? scanned : scanned.filter((a) => a.kind !== 'video');
-    await registerAssets(source, assets, (evt) => send('backup:event', { ...evt, oneshot: true }));
-    let targetResult = null;
-    const ensureTarget = async () => {
-      targetResult = await volume.waitForTarget(settings.backupRoot, settings.backupVolumeUUID, {
-        timeoutMs: settings.targetWaitMs || 60000,
-        intervalMs: 1000,
-        signal: controller.signal,
-        onAttempt: (info) =>
-          send('backup:event', { type: 'target_waiting', attempt: info.attempt, elapsedMs: info.elapsedMs, root: settings.backupRoot }),
-      });
-      return targetResult;
-    };
-    const summary = await runBackupLanes({
-      db,
-      source,
-      assets,
-      downloads: [],
-      root: settings.backupRoot,
-      expectedVolumeUuid: settings.backupVolumeUUID,
-      template: normalizeTemplate(settings.ruleTemplate),
-      signal: controller.signal,
-      dryRun,
-      ensureTarget,
-      onEvent: (evt) => send('backup:event', { ...evt, oneshot: true }),
-    });
-    return { summary, folder: dir, volumeUuid: targetResult?.info?.uuid || null };
-  } finally {
-    activeJob = null;
-  }
-});
+    return { full, ...before, assets: 0, sources: 0, dbBackup, cleared };
+  }));
 
 /* ---------- 資料庫：移機與重建 ---------- */
-async function reopenDb() {
-  if (db) {
-    try {
-      db.close();
-    } catch {
-      /* ignore */
-    }
-  }
-  db = openIndex(path.join(app.getPath("userData"), "index.db"));
-}
-
 ipcMain.handle("db:info", async () => {
   const p = path.join(app.getPath("userData"), "index.db");
   const st = await fsp.stat(p).catch(() => null);
   return { path: p, size: st ? st.size : 0, sources: db.listSources().length, assets: db.stats().total };
 });
 
-ipcMain.handle("db:export", async (_e, { path: target } = {}) => {
+ipcMain.handle('db:export', (_e, { path: target } = {}) => runJob('export', async signal => {
   let out = target;
   if (!out) {
     const res = await dialog.showSaveDialog(win, {
@@ -848,14 +650,11 @@ ipcMain.handle("db:export", async (_e, { path: target } = {}) => {
     if (res.canceled || !res.filePath) return { ok: false, canceled: true };
     out = res.filePath;
   }
-  db.checkpoint();
-  await fsp.copyFile(path.join(app.getPath("userData"), "index.db"), out);
-  const st = await fsp.stat(out).catch(() => null);
-  return { ok: true, path: out, size: st ? st.size : 0 };
-});
+  signal.throwIfAborted();
+  return exportIndex(db, out);
+}));
 
-ipcMain.handle("db:import", async (_e, { path: incomingPath } = {}) => {
-  if (activeJob) throw new Error("有工作進行中（備份／掃描／偵測），請先取消或等它結束再匯入");
+ipcMain.handle('db:import', (_e, { path: incomingPath } = {}) => runJob('import', async signal => {
   let incoming = incomingPath;
   if (!incoming) {
     const res = await dialog.showOpenDialog(win, {
@@ -866,51 +665,46 @@ ipcMain.handle("db:import", async (_e, { path: incomingPath } = {}) => {
     if (res.canceled || !res.filePaths.length) return { ok: false, canceled: true };
     incoming = res.filePaths[0];
   }
-  const st = await fsp.stat(incoming).catch(() => null);
-  if (!st) throw new Error("找不到指定的資料庫檔案");
-  const live = path.join(app.getPath("userData"), "index.db");
-  if (await fsutil.exists(live)) {
-    db.checkpoint();
-    await fsp.copyFile(live, live + ".bak-" + Date.now());
-  }
-  await fsp.copyFile(incoming, live);
-  await reopenDb();
-  // 舊機的家目錄前綴換成本機（/Users/old → /Users/new）
-  const home = os.homedir();
-  let remapped = 0;
-  for (const s of db.listSources()) {
-    const m = /^(\/Users\/[^/]+)/.exec(s.path || "");
-    if (m && m[1] !== home) remapped += db.relinkPaths({ from: m[1], to: home });
-  }
-  return { ok: true, path: live, remapped, sources: db.listSources().length, assets: db.stats().total };
-});
+  signal.throwIfAborted();
+  const transfer = importIndex(db, incoming, next => {
+    const home = os.homedir();
+    let remapped = 0;
+    for (const source of next.listSources()) {
+      const m = /^(\/Users\/[^/]+)/.exec(source.path || '');
+      if (m && m[1] !== home) remapped += next.relinkPaths({ from: m[1], to: home });
+    }
+    const settings = { ...DEFAULT_SETTINGS, ...next.getSetting('settings', {}) };
+    next.activateTarget(settings.backupRoot, settings.backupVolumeUUID);
+    return remapped;
+  });
+  thumbCacheClear();
+  return { ...transfer, remapped: transfer.result, sources: db.listSources().length, assets: db.stats().total };
+}));
 
-ipcMain.handle("db:rebuild", async (_e, { root, hash = true } = {}) => {
-  if (activeJob) throw new Error("已有進行中的工作");
-  const settings = getSettings();
-  const target = root || settings.backupRoot;
-  const controller = new AbortController();
-  activeJob = { controller, kind: "rebuild" };
-  try {
-    const res = await lazy("rebuild").rebuildFromTarget({
-      db,
-      root: target,
-      computeHash: hash !== false,
-      signal: controller.signal,
-      onEvent: (evt) => send("db:event", evt),
-    });
-    send("db:event", { type: "done", ...res });
-    return res;
-  } finally {
-    activeJob = null;
+ipcMain.handle('db:rebuild', (_e, { root, hash = true } = {}) => runJob('rebuild', async (signal, settings) => {
+  if (root && path.resolve(root) !== path.resolve(settings.backupRoot)) throw new Error('請先在設定切換備份目標');
+  const info = await volume.volumeInfo(settings.backupRoot);
+  signal.throwIfAborted();
+  if (settings.backupVolumeUUID && info.uuid !== settings.backupVolumeUUID) throw new Error('無法確認原本的備份碟');
+  if (!settings.backupVolumeUUID && info.uuid && (await fsp.stat(settings.backupRoot)).isDirectory()) {
+    signal.throwIfAborted();
+    activateTarget({ ...settings, backupVolumeUUID: info.uuid });
+    db.setSetting('settings', { ...getSettings(), backupVolumeUUID: info.uuid, lastVerifyAt: null });
   }
-});
-
+  const onEvent = events('db:event');
+  const scan = scanOptions(signal, onEvent);
+  const res = await lazy('rebuild').rebuildFromTarget({
+    db, root: settings.backupRoot, computeHash: hash !== false, signal, onEvent, onError: scan.onError,
+  });
+  onEvent({ type: 'done', ...res });
+  return res;
+}));
 
 /* ---------- 掃描登記（讓新來源馬上出現在瀏覽頁） ---------- */
-async function registerAssets(source, assets, onEvent) {
-  let done = 0;
+async function registerAssets(source, assets, { signal, onEvent, onError }) {
+  let done = 0, processed = 0;
   for (const asset of assets) {
+    if (signal.aborted) break;
     try {
       db.registerAsset({
         source_id: source.id,
@@ -927,45 +721,45 @@ async function registerAssets(source, assets, onEvent) {
         kind: asset.kind,
       });
       done += 1;
-    } catch {
-      /* 單筆失敗不影響其他 */
+    } catch (error) {
+      onError({ operation: 'register', path: asset.path, code: error.code, message: error.message, fatal: false });
     }
-    if (onEvent && done % 200 === 0) onEvent({ type: 'registering', sourceId: source.id, done: done, total: assets.length });
-    // 3 萬多筆時定期讓出事件迴圈，避免主程序卡住
-    if (done % 500 === 0) await new Promise((resolve) => setImmediate(resolve));
+    processed++;
+    if (processed % 200 === 0) onEvent({ type: 'registering', done: processed, total: assets.length });
+    if (processed % 500 === 0) await new Promise(resolve => setImmediate(resolve));
   }
-  // Live Photo：MOV 併回照片，登記階段就算一張（不必等備份）
-  await linkLivePhotos(source, assets);
+  if (!signal.aborted) await linkLivePhotos(source, assets);
   return { total: done };
 }
 
-async function scanInBackground(sourceId) {
-  if (activeJob) {
-    // 有工作進行中就先不掃，等使用者手動重掃
-    return { skipped: true };
-  }
-  const source = db.getSource(sourceId);
-  if (!source) return { skipped: true };
-  const controller = new AbortController();
-  let finish;
-  const done = new Promise((resolve) => {
-    finish = resolve;
+function scanSource(sourceId) {
+  return runJob('scan', async (signal, settings) => {
+    const source = db.getSource(sourceId);
+    if (!source) throw new Error('找不到來源');
+    const onEvent = events('scan:event', { sourceId });
+    const scan = scanOptions(signal, onEvent);
+    onEvent({ type: 'start', label: source.label });
+    try {
+      const input = await collectInput(source, scan, settings);
+      const { total } = await registerAssets(source, [...input.available, ...input.downloads], scan);
+      if (!signal.aborted) db.touchSourceScan(sourceId);
+      const result = { total, available: input.available.length, missing: input.downloads.length,
+        scanErrors: scan.scanErrors.length, interrupted: signal.aborted };
+      onEvent({ type: 'done', ...result, registered: total });
+      return result;
+    } catch (error) {
+      if (!scan.scanErrors.some(issue => issue.fatal)) onEvent({ type: 'error', message: error.message });
+      throw error;
+    }
   });
-  activeJob = { controller, kind: 'scan', done };
-  try {
-    send('scan:event', { type: 'start', sourceId: sourceId, label: source.label });
-    const input = await collectInput(source, {
-      signal: controller.signal,
-      onEvent: (evt) => send('scan:event', evt),
-    });
-    const registered = await registerAssets(source, [...input.available, ...input.downloads], (evt) => send('scan:event', evt));
-    db.touchSourceScan(sourceId);
-    send('scan:event', { type: 'done', sourceId: sourceId, total: registered.total, registered: registered.total });
-    return registered;
-  } finally {
-    activeJob = null;
-    if (finish) finish();
-  }
+}
+
+function scheduleScan(row) {
+  setTimeout(() => {
+    if (!db || jobs.busy || db.getSource(row.id)?.path !== row.path) return;
+    // scanSource 已通知 renderer；背景作業沒有等待 IPC 回傳的呼叫者。
+    scanSource(row.id).catch(() => {});
+  }, 50);
 }
 
 /* ---------- 縮圖快取 ---------- */
@@ -1061,9 +855,7 @@ ipcMain.handle("photos:addSource", async (_e, customPath) => {
   if (!lib.exists) throw new Error("找不到 Photos 圖庫");
   const row = db.upsertSource({ kind: "photos", path: lib.path, label: "Photos 圖庫" });
   // 加入後立刻在背景掃描登記（與資料夾來源一致），使用者不必手動觸發
-  setTimeout(() => {
-    scanInBackground(row.id).catch(() => {});
-  }, 50);
+  scheduleScan(row);
   return row;
 });
 
@@ -1076,225 +868,59 @@ ipcMain.handle("applescript:check", async () => {
 });
 
 /* ---------- 重複偵測 ---------- */
-ipcMain.handle("duplicates:scan", async () => {
-  if (activeJob) throw new Error("已有進行中的工作");
-  const dup = lazy("duplicates");
-  const controller = new AbortController();
-  activeJob = { controller, kind: "dup" };
-  try {
-    const all = db.listAssets({ limit: 200000 }).rows;
-    const res = await dup.detectDuplicates(all, {
-      threshold: getSettings().dhashThreshold === null ? 0 : getSettings().dhashThreshold ?? 6,
-      signal: controller.signal,
-      onProgress: (p) => send("dup:event", { type: "progress", ...p }),
-      // 每算完一張就回寫，中途取消也不用重跑
-      onHash: (entry) => {
-        try {
-          if (entry.sha256) db.setSha256(entry.id, entry.sha256);
-          if (entry.phash2) db.setPhash2(entry.id, entry.phash2);
-        } catch {
-          /* 單筆回寫失敗忽略 */
-        }
-      },
-    });
-    for (const entry of res.updated || []) {
-      if (entry.phash2) db.setPhash2(entry.id, entry.phash2);
-      else if (entry.phash) db.setPhash(entry.id, entry.phash);
-      if (entry.sha256) db.setSha256(entry.id, entry.sha256);
-    }
-    db.replaceDuplicateGroups(res.groups.map((g) => ({ kind: g.kind, ids: g.ids, distance: g.distance })));
-    const stats = db.duplicateStats();
-    const payload = { ...stats, scanned: res.scanned, skipped: res.skipped };
-    send("dup:event", { type: "done", ...payload });
+ipcMain.handle('duplicates:scan', () => runJob('dup', async (signal, settings) => {
+  const dup = lazy('duplicates');
+  const onEvent = events('dup:event');
+  const cancelled = (scanned = 0, skipped = 0) => {
+    const payload = { ...db.duplicateStats(), cancelled: true, scanned, skipped };
+    onEvent({ type: 'cancelled', ...payload });
     return payload;
-  } finally {
-    activeJob = null;
+  };
+  // 分頁讀取但只比對一次，避免漏掉跨頁的重複組。
+  const all = [];
+  while (!signal.aborted) {
+    const { rows, total } = db.listAssets({ limit: 5000, offset: all.length });
+    all.push(...rows);
+    if (all.length >= total) break;
+    if (!rows.length) throw new Error('重複偵測未能讀取完整清單');
+    await new Promise(resolve => setImmediate(resolve));
   }
-});
+  if (signal.aborted) return cancelled();
+  const saveHash = entry => {
+    if (entry.sha256) db.setSha256(entry.id, entry.sha256);
+    if (entry.phash2) db.setPhash2(entry.id, entry.phash2);
+    else if (entry.phash) db.setPhash(entry.id, entry.phash);
+  };
+  const res = await dup.detectDuplicates(all, {
+    threshold: settings.dhashThreshold === null ? 0 : settings.dhashThreshold ?? 6,
+    signal, onProgress: p => onEvent({ type: 'progress', ...p }), onHash: saveHash,
+  });
+  if (signal.aborted || res.cancelled) return cancelled(res.scanned, res.skipped);
+  for (const entry of res.updated || []) saveHash(entry);
+  db.replaceDuplicateGroups(res.groups.map(({ kind, ids, distance }) => ({ kind, ids, distance })));
+  const payload = { ...db.duplicateStats(), scanned: res.scanned, skipped: res.skipped };
+  onEvent({ type: 'done', ...payload });
+  return payload;
+}));
 
 ipcMain.handle("duplicates:list", () => db.listDuplicateGroups());
 
-// 只允許刪「備份目標區」的檔案：來源端一律不刪（決策 3）
-ipcMain.handle("duplicates:delete", async (_e, { assetIds }) => {
-  const settings = getSettings();
-  const root = path.resolve(settings.backupRoot || "");
-  const out = { deleted: [], blocked: [], missing: [] };
-  for (const id of assetIds || []) {
-    const asset = db.getAsset(id);
-    if (!asset || !asset.dest_path) {
-      out.blocked.push({ id, reason: "no_dest" });
-      continue;
-    }
-    const target = path.resolve(asset.dest_path);
-    if (!root || !volume.isInside(root, target)) {
-      out.blocked.push({ id, reason: "outside_backup_root" });
-      continue;
-    }
-    try {
-      await shell.trashItem(target); // 移到資源回收桶，誤刪可救
-      out.deleted.push(id);
-      db.markPendingByDestPath(target); // 共用同一份備份檔的其他資產也一起回到待備份
-      db.removeDuplicateAssets([id]);
-    } catch (err) {
-      if (err.code === "ENOENT") {
-        out.missing.push(id);
-        db.markPendingByDestPath(target);
-        db.removeDuplicateAssets([id]);
-      } else {
-        out.blocked.push({ id, reason: String(err.code || err.message) });
-      }
-    }
+function scanOptions(signal, onEvent) {
+  const scanErrors = [];
+  return { signal, onEvent, scanErrors, onError(issue) {
+    scanErrors.push(issue);
+    onEvent({ type: 'scan_error', ...issue });
+  } };
+}
+
+async function collectInput(source, { signal, onEvent, onError }, settings) {
+  const includeVideos = settings.includeVideos !== false;
+  if (source.kind === 'photos') {
+    return collectPhotosInput(source, { db, signal, onEvent, includeVideos, downloadMissing: settings.downloadMissing !== false });
   }
-  return out;
-});
-
-/* ---------- 來源資產蒐集（資料夾 / Photos） ---------- */
-// Photos 匯出（AppleScript）只能寫到它有權限的位置：實測 ~/Pictures 底下的資料夾會產生檔案，
-// 寫到 ~/Library/Application Support/<app>/… 或 ~/Desktop 會「exit 0 但資料夾空的」（沙盒／TCC 靜默失敗），
-// 造成每筆下載都是 exported-file-not-found。因此中繼目錄放在圖片檔案夾底下的隱藏資料夾。
-const stagingDir = () => path.join(app.getPath("pictures"), ".photo-backup-staging");
-
-async function collectFolderAssets(source, { signal, onEvent }) {
-  const settings = getSettings();
-  const target = await volume.checkTarget(settings.backupRoot, settings.backupVolumeUUID);
-  return scanWithMeta(source.path, {
-    sourceLabel: source.label,
-    ignore: target.ok ? [path.resolve(settings.backupRoot)] : [],
-    signal,
-    onProgress: (p) => onEvent({ type: "progress", sourceId: source.id, ...p }),
+  const assets = await scanWithMeta(source.path, {
+    db, sourceId: source.id, sourceLabel: source.label, ignore: [path.resolve(settings.backupRoot)], signal, onError,
+    onProgress: p => onEvent({ type: 'progress', ...p }),
   });
-}
-
-/**
- * Photos 圖庫：只做清單分類，不下載。
- * 回傳 { available, downloads } —— 下載交給備份的「下載 lane」與複製同時進行。
- */
-async function collectPhotosInput(source, { signal, onEvent }) {
-  const photos = lazy("photos");
-  const settings = getSettings();
-  const lib = await photos.findLibrary(source.path);
-  if (!lib.exists) throw new Error("找不到 Photos 圖庫（可能需要全磁碟存取權限）");
-  const list = photos.listLibraryAssets(lib.path);
-  onEvent({ type: "library", sourceId: source.id, total: list.length });
-
-  const available = [];
-  const downloads = [];
-  let skipped = 0;
-
-  // 先把清單攤平成「照片 + Live Photo 的 MOV」兩種項目，再一次平行取檔案資訊，
-  // 避免 3 萬多筆逐一 stat 造成備份開始前長時間沒動靜。
-  const entries = [];
-  for (const item of list) {
-    const meta = {
-      date: item.date,
-      make: item.make,
-      model: item.model,
-      camera: item.camera,
-      width: item.width,
-      height: item.height,
-    };
-    entries.push({ item: item, kind: item.kind, filename: item.filename, identity: "photos://" + item.uuid, meta: meta });
-    if (item.liveVideo) {
-      entries.push({
-        item: item.liveVideo,
-        kind: "video",
-        filename: item.liveVideo.filename,
-        identity: "photos://" + item.uuid + "#video",
-        photoPath: "photos://" + item.uuid,
-        meta: meta,
-      });
-    }
-  }
-
-  const toCommon = (entry) => ({
-    path: entry.identity,
-    photoPath: entry.photoPath || null,
-    relPath: entry.filename,
-    filename: entry.filename,
-    ext: path.extname(entry.filename).toLowerCase(),
-    date: entry.meta.date,
-    dateSource: entry.meta.date ? "db" : null,
-    make: entry.meta.make,
-    model: entry.meta.model,
-    camera: entry.meta.camera,
-    lens: null,
-    width: entry.meta.width,
-    height: entry.meta.height,
-    kind: entry.kind,
-    sourceLabel: source.label,
-  });
-
-  const CHUNK = 64;
-  for (let i = 0; i < entries.length; i += CHUNK) {
-    if (signal && signal.aborted) break;
-    const slice = entries.slice(i, i + CHUNK);
-    const stats = await Promise.all(
-      slice.map((entry) => (entry.item.originalPath ? fsp.stat(entry.item.originalPath).catch(() => null) : Promise.resolve(null))),
-    );
-    slice.forEach((entry, j) => {
-      const st = stats[j];
-      if (st) {
-        available.push({ ...toCommon(entry), filePath: entry.item.originalPath, size: st.size, mtimeMs: Math.round(st.mtimeMs) });
-      } else if (entry.item.originalPath) {
-        // 標到原圖路徑卻讀不到（權限或檔案消失）→ 當成缺圖處理
-        if (settings.downloadMissing) downloads.push({ uuid: entry.item.uuid, ...toCommon(entry), size: entry.item.size || 0 });
-        else skipped += 1;
-      } else if (settings.downloadMissing) {
-        downloads.push({ uuid: entry.item.uuid, ...toCommon(entry), size: entry.item.size || 0 });
-      } else {
-        skipped += 1;
-      }
-    });
-    onEvent({
-      type: "collecting",
-      sourceId: source.id,
-      done: Math.min(i + CHUNK, entries.length),
-      total: entries.length,
-      available: available.length,
-      missing: downloads.length,
-    });
-  }
-
-  onEvent({ type: "library", sourceId: source.id, total: list.length, available: available.length, missing: downloads.length, skipped: skipped });
-  return { available, downloads };
-}
-
-async function collectInput(source, opts) {
-  const includeVideos = getSettings().includeVideos !== false; // 決策 2：影片納入（可關）
-  const keepVideos = (list) => (includeVideos ? list : list.filter((a) => a.kind !== "video"));
-  if (source.kind === "photos") {
-    const input = await collectPhotosInput(source, opts);
-    return { available: keepVideos(input.available), downloads: keepVideos(input.downloads) };
-  }
-  const assets = await collectFolderAssets(source, opts);
-  return { available: keepVideos(assets), downloads: [] };
-}
-
-/** 下載回來的檔案 → 可備份資產（身分識別仍是 photos://uuid）。 */
-async function assetFromDownload(item, filePath) {
-  const st = await fsp.stat(filePath).catch(() => null);
-  return {
-    path: item.path,
-    filePath: filePath,
-    relPath: item.filename,
-    filename: item.filename,
-    ext: item.ext,
-    size: st ? st.size : item.size || 0,
-    mtimeMs: st ? Math.round(st.mtimeMs) : 0,
-    date: item.date,
-    dateSource: item.dateSource,
-    make: item.make,
-    model: item.model,
-    camera: item.camera,
-    lens: null,
-    width: item.width,
-    height: item.height,
-    kind: item.kind,
-    sourceLabel: item.sourceLabel,
-  };
-}
-
-/** 匯出的原圖只是中繼檔（AppleScript 匯出時圖庫本身也會下載原圖），備份成功後清掉。 */
-async function cleanupStaging() {
-  await fsp.rm(stagingDir(), { recursive: true, force: true }).catch(() => {});
+  return { available: includeVideos ? assets : assets.filter(a => a.kind !== 'video'), downloads: [] };
 }
