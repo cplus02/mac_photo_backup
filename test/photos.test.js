@@ -6,7 +6,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { makeTempDir, cleanup } = require('./helpers/tmpdir');
-const { DEFAULT_LIBRARY, findLibrary, listLibraryAssets } = require('../core/photos');
+const { DEFAULT_LIBRARY, findLibrary, listLibraryAssets, listLibraryCandidates } = require('../core/photos');
 const { exportOriginal, exportWithRetry, checkAutomation } = require('../core/applescript');
 
 const CORE_EPOCH_MS = Date.UTC(2001, 0, 1);
@@ -193,6 +193,109 @@ test('photos：listLibraryAssets 讀清單、日期、機種、原圖存在與�
     assert.equal(listLibraryAssets(dbPath).length, 6);
   } finally {
     await cleanup(root);
+  }
+});
+
+async function liveLibrary(t, sql) {
+  const { root, lib, dbPath } = await makeLibrary();
+  t.after(() => cleanup(root));
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('ALTER TABLE ZASSET ADD COLUMN ZPLAYBACKSTYLE INTEGER; ' + sql);
+  } finally {
+    db.close();
+  }
+  return lib;
+}
+
+test('photos：原生 Live Photo 依同一資產的原始影片辨識，不因多筆資源重複或吞掉同名 MOV', async t => {
+  const lib = await liveLibrary(t, `
+    UPDATE ZASSET SET ZKINDSUBTYPE=2, ZPLAYBACKSTYLE=CASE Z_PK WHEN 1 THEN 1 WHEN 2 THEN 3 ELSE 5 END
+      WHERE Z_PK IN (1,2,3,7);
+    CREATE TABLE ZINTERNALRESOURCE (ZASSET INTEGER, ZRESOURCETYPE INTEGER, ZVERSION INTEGER, ZTRASHEDSTATE INTEGER);
+    INSERT INTO ZINTERNALRESOURCE VALUES (1,3,0,NULL),(2,3,0,0),(2,3,0,0),(3,3,0,0),(7,3,0,0),(8,3,0,0);
+  `);
+  for (const list of [listLibraryAssets, listLibraryCandidates]) {
+    const assets = list(lib);
+    assert.equal(assets.length, 7);
+    for (const uuid of ['AAAA-0001', 'BBBB-0002', 'GGGG-0007']) {
+      const asset = assets.find(a => a.uuid === uuid);
+      assert.equal(asset.kind, 'live');
+      assert.equal(asset.nativeLive, true);
+      assert.equal(asset.liveVideo, null);
+    }
+    assert.equal(assets.find(a => a.uuid === 'CCCC-0003').kind, 'video');
+    assert.equal(assets.find(a => a.uuid === 'HHHH-0008').kind, 'photo');
+  }
+});
+
+test('photos：缺少原始影片時，不把已刪除、其他版本、其他種類或其他資產的資源當 Live', async t => {
+  const lib = await liveLibrary(t, `
+    UPDATE ZASSET SET ZKINDSUBTYPE=2, ZPLAYBACKSTYLE=3 WHERE Z_PK IN (1,2,7,8);
+    CREATE TABLE ZINTERNALRESOURCE (ZASSET INTEGER, ZRESOURCETYPE INTEGER, ZVERSION INTEGER, ZTRASHEDSTATE INTEGER);
+    INSERT INTO ZINTERNALRESOURCE VALUES (1,3,1,0),(2,3,0,1),(7,1,0,0),(99,3,0,0);
+  `);
+  for (const list of [listLibraryAssets, listLibraryCandidates]) {
+    const assets = list(lib);
+    assert.equal(assets.filter(a => a.kind === 'photo').length, 4);
+    assert.equal(assets.find(a => a.uuid === 'CCCC-0003').kind, 'video');
+    assert.ok(!assets.some(a => a.nativeLive));
+  }
+});
+
+test('photos：資源表無版本欄仍檢查影片，明確靜態照片不配對同名 MOV', async t => {
+  const lib = await liveLibrary(t, `
+    UPDATE ZASSET SET ZKINDSUBTYPE=2 WHERE Z_PK IN (1,7);
+    UPDATE ZASSET SET ZPLAYBACKSTYLE=1 WHERE Z_PK=2;
+    CREATE TABLE ZINTERNALRESOURCE (ZASSET INTEGER, ZRESOURCETYPE INTEGER);
+    INSERT INTO ZINTERNALRESOURCE VALUES (1,3),(2,3);
+  `);
+  for (const list of [listLibraryAssets, listLibraryCandidates]) {
+    const assets = list(lib);
+    assert.equal(assets.find(a => a.uuid === 'AAAA-0001').nativeLive, true);
+    assert.equal(assets.find(a => a.uuid === 'GGGG-0007').kind, 'photo');
+    assert.equal(assets.find(a => a.uuid === 'BBBB-0002').kind, 'photo');
+    assert.equal(assets.find(a => a.uuid === 'CCCC-0003').kind, 'video');
+  }
+});
+
+test('photos：無資源表或必要欄位時，依子型別或播放型態回退，不猜配明確靜態照片', async t => {
+  for (const schema of [
+    '',
+    'CREATE TABLE ZINTERNALRESOURCE (ZASSET INTEGER)',
+    'CREATE TABLE ZINTERNALRESOURCE (ZRESOURCETYPE INTEGER)',
+  ]) {
+    const lib = await liveLibrary(t, `
+      UPDATE ZASSET SET ZKINDSUBTYPE=2, ZPLAYBACKSTYLE=1 WHERE Z_PK=1;
+      UPDATE ZASSET SET ZPLAYBACKSTYLE=1 WHERE Z_PK=2;
+      UPDATE ZASSET SET ZPLAYBACKSTYLE=3 WHERE Z_PK=7;
+      ${schema}
+    `);
+    for (const list of [listLibraryAssets, listLibraryCandidates]) {
+      const assets = list(lib);
+      assert.equal(assets.find(a => a.uuid === 'AAAA-0001').nativeLive, true);
+      const playbackLive = assets.find(a => a.uuid === 'GGGG-0007');
+      assert.equal(playbackLive.kind, 'live');
+      assert.equal(playbackLive.nativeLive, true);
+      assert.equal(playbackLive.liveVideo, null);
+      assert.equal(assets.find(a => a.uuid === 'BBBB-0002').kind, 'photo');
+      assert.equal(assets.find(a => a.uuid === 'CCCC-0003').kind, 'video');
+    }
+  }
+});
+
+test('photos：缺少子型別與播放欄位的舊圖庫仍可用同名、時間配對', async t => {
+  const lib = await liveLibrary(t, `
+    ALTER TABLE ZASSET DROP COLUMN ZKINDSUBTYPE;
+    ALTER TABLE ZASSET DROP COLUMN ZPLAYBACKSTYLE;
+  `);
+  for (const list of [listLibraryAssets, listLibraryCandidates]) {
+    const assets = list(lib);
+    const live = assets.find(a => a.uuid === 'BBBB-0002');
+    assert.equal(live.kind, 'live');
+    assert.equal(live.nativeLive, undefined);
+    assert.equal(live.liveVideo.uuid, 'CCCC-0003');
+    assert.equal(assets.length, 6);
   }
 });
 

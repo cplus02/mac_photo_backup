@@ -881,7 +881,6 @@ async function renderViewer() {
   $('#vTitle').textContent = a.filename;
   $('#vTitle').title = a.filename;
   $('#vCounter').textContent = state.viewer.index + 1 + ' / ' + state.assets.length;
-  applyZoom();
 
   const canvas = $('#vCanvas');
   stopViewerVideo();
@@ -935,7 +934,6 @@ async function renderViewer() {
       img.style.cssText = 'border-radius:10px';
       canvas.appendChild(img);
       ph.hidden = true;
-      layoutMedia();
       if (a.kind === 'live') enableLivePhoto(a.id, img, token);
     } else {
       ph.textContent = '無法預覽（' + (KIND_TEXT[a.kind] || '照片') + '）';
@@ -974,6 +972,8 @@ async function renderViewer() {
       );
     })
     .join('');
+  // 縮圖列與資訊欄會改變可用空間，排好後再計算符合視窗的尺寸。
+  applyZoom();
   requestThumbs('#vStrip [data-thumb]');
   const current = $('#vStrip .v-thumb.on');
   if (current && current.scrollIntoView) current.scrollIntoView({ inline: 'center', block: 'nearest' });

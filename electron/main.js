@@ -399,11 +399,14 @@ function startBackup({ sourceId, dryRun = false, template, path: dir, failedOnly
       const selected = item => failed.has(item.path);
       input.available = input.available.filter(selected);
       input.downloads = input.downloads.filter(selected).map(item =>
-        failed.has(item.path + '#video') ? item : { ...item, skipCompanion: true });
+        failed.has(item.companion?.path || item.path + '#video') ? item : { ...item, skipCompanion: true });
     }
     if (oneshot && !dryRun) await registerAssets(source, input.available, scan);
     if (signal.aborted) return { summary: { interrupted: true, total: 0 } };
-    if (!oneshot && !dryRun) db.touchSourceScan(sourceId);
+    if (!oneshot && !dryRun) {
+      if (input.nativeVideos?.length) db.syncNativeLivePhotos(sourceId, input.nativeVideos);
+      db.touchSourceScan(sourceId);
+    }
     const downloadErrors = new Map();
     const includeVideos = settings.includeVideos !== false;
     const run = downloadFn => runBackupLanes({
@@ -745,7 +748,10 @@ function scanSource(sourceId) {
     try {
       const input = await collectInput(source, scan, settings);
       const { total } = await registerAssets(source, [...input.available, ...input.downloads], scan);
-      if (!signal.aborted) db.touchSourceScan(sourceId);
+      if (!signal.aborted) {
+        if (input.nativeVideos?.length) db.syncNativeLivePhotos(sourceId, input.nativeVideos);
+        db.touchSourceScan(sourceId);
+      }
       const result = { total, available: input.available.length, missing: input.downloads.length,
         scanErrors: scan.scanErrors.length, interrupted: signal.aborted };
       onEvent({ type: 'done', ...result, registered: total });
@@ -831,7 +837,9 @@ ipcMain.handle('assets:liveVideo', async (_e, id) => {
   let video;
   if (source?.kind === 'photos') {
     if (!/^photos:\/\/[^/#]+$/.test(photo.source_path)) return null;
-    video = db.findBySourcePath(source.id, photo.source_path + '#video');
+    // 原生影片尚未補齊時不可回退到舊版以檔名猜測的配對。
+    video = db.findBySourcePath(source.id, photo.source_path + '#paired') ||
+      db.findBySourcePath(source.id, photo.source_path + '#video');
     if (video?.kind !== 'video' || video.linked_to !== photo.id) return null;
   } else if (source?.kind === 'folder') {
     if (!path.isAbsolute(photo.source_path)) return null;

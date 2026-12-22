@@ -668,6 +668,24 @@ class Index {
     this.db.prepare('UPDATE assets SET linked_to = ? WHERE id = ?').run(parentId, id);
   }
 
+  // 已完成的主圖不會再經過複製流程。原生影片另建身分，即使暫不匯出也不能播放舊 #video。
+  syncNativeLivePhotos(sourceId, videos) {
+    const mark = this.db.prepare(`UPDATE assets SET kind='live'
+      WHERE source_id=? AND source_path=? AND kind='photo'`);
+    const pair = this.db.prepare(`INSERT INTO assets (source_id, source_path, filename, kind, linked_to, captured_at, updated_at)
+      SELECT source_id, ?, ?, 'video', id, captured_at, ? FROM assets
+      WHERE source_id=? AND source_path=? AND kind='live'
+      ON CONFLICT(source_id, source_path) DO UPDATE SET linked_to=excluded.linked_to
+        WHERE assets.linked_to IS NOT excluded.linked_to`);
+    const now = nowIso();
+    transaction(this.db, () => {
+      for (const video of videos) {
+        mark.run(sourceId, video.photoPath);
+        pair.run(video.path, video.filename, now, sourceId, video.photoPath);
+      }
+    });
+  }
+
   /** 只校正照片類型，舊 MOV 的關聯、歷史失敗與各目標副本都保留。 */
   correctStaleLivePhotos(sourceId, paths) {
     const update = this.db.prepare(`UPDATE assets AS p SET kind = 'photo'
@@ -716,8 +734,11 @@ class Index {
     // 解除 Live 配對後，獨立影片有自己的來源路徑，不能再要求照片匯出舊 #video。
     where.push(`NOT EXISTS (
       SELECT 1 FROM assets p WHERE p.id = a.linked_to AND p.source_id = a.source_id
-        AND p.source_path LIKE 'photos://%' AND a.source_path = p.source_path || '#video'
-        AND a.kind = 'video' AND p.kind <> 'live'
+        AND p.source_path LIKE 'photos://%' AND a.kind = 'video'
+        AND a.source_path IN (p.source_path || '#video', p.source_path || '#paired')
+        AND (p.kind <> 'live' OR (a.source_path=p.source_path || '#video' AND EXISTS (
+          SELECT 1 FROM assets n WHERE n.source_id=p.source_id AND n.source_path=p.source_path || '#paired'
+        )))
     )`);
     return this.db.prepare(`SELECT a.source_path FROM assets a WHERE ${where.join(' AND ')}`)
       .all(...(sourceId ? [sourceId] : [])).map(row => row.source_path);
@@ -769,6 +790,15 @@ class Index {
     return { groups: row.groups || 0, assets: row.assets || 0 };
   }
 
+  displayStatus() {
+    // 合併顯示時主圖完成不等於整組完成；單檔紀錄仍供增量與驗證使用。
+    if (this.getSetting('settings')?.includeVideos === false) return 'backup_status';
+    return `CASE WHEN kind='live' AND backup_status='done' THEN COALESCE((
+      SELECT v.backup_status FROM assets v WHERE v.source_id=assets.source_id
+        AND v.source_path=assets.source_path || '#paired' AND v.linked_to=assets.id
+    ), 'done') ELSE backup_status END`;
+  }
+
   /**
    * 樹狀側欄用的聚合統計（年份／日期／機種）。
    * 用 SQL 分組，不受清單筆數上限影響，3 萬多筆也正確。
@@ -781,7 +811,7 @@ class Index {
       else if (status === 'duplicate') where.push('id IN (SELECT asset_id FROM duplicates)');
       else if (status === 'dupMarked') where.push('dup_marked = 1');
       else {
-        where.push('backup_status = ?');
+        where.push(`(${this.displayStatus()}) = ?`);
         args.push(status);
       }
     }
@@ -824,7 +854,8 @@ class Index {
            COUNT(*) AS total,
            SUM(CASE WHEN backup_status = 'done' THEN 1 ELSE 0 END) AS done,
            SUM(CASE WHEN backup_status <> 'done' THEN 1 ELSE 0 END) AS pending
-         FROM assets WHERE linked_to IS NULL GROUP BY source_id`,
+         FROM (SELECT source_id, ${this.displayStatus()} AS backup_status
+           FROM assets WHERE linked_to IS NULL) GROUP BY source_id`,
       )
       .all();
   }
@@ -849,6 +880,7 @@ class Index {
   } = {}) {
     const where = [];
     const args = [];
+    const displayStatus = includeLinked ? 'backup_status' : this.displayStatus();
     // Live Photo 的 MOV 併在照片裡，預設不單獨列出（只算一張）
     if (!includeLinked) where.push('linked_to IS NULL');
     if (status && status !== 'all') {
@@ -859,7 +891,7 @@ class Index {
       } else if (status === 'dupMarked') {
         where.push('dup_marked = 1');
       } else {
-        where.push('backup_status = ?');
+        where.push(`(${displayStatus}) = ?`);
         args.push(status);
       }
     }
@@ -914,8 +946,12 @@ class Index {
       kind_asc: 'kind ASC, captured_at DESC',
     };
     const order = orders[sort] || orders.date_desc;
-    const sql = `SELECT * FROM assets ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order} LIMIT ? OFFSET ?`;
+    const sql = `SELECT *, ${displayStatus} AS display_status FROM assets ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order} LIMIT ? OFFSET ?`;
     const rows = this.db.prepare(sql).all(...args, limit, offset);
+    for (const row of rows) {
+      row.backup_status = row.display_status;
+      delete row.display_status;
+    }
     const total = this.db
       .prepare(`SELECT COUNT(*) AS n FROM assets ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`)
       .get(...args).n;
@@ -929,11 +965,12 @@ class Index {
            SUM(CASE WHEN backup_status = 'done' THEN 1 ELSE 0 END) AS done,
            SUM(CASE WHEN backup_status = 'pending' THEN 1 ELSE 0 END) AS pending,
            SUM(CASE WHEN backup_status = 'failed' THEN 1 ELSE 0 END) AS failed,
-           SUM(CASE WHEN backup_status = 'done' THEN size ELSE 0 END) AS doneBytes,
-           SUM(CASE WHEN backup_status <> 'done' THEN size ELSE 0 END) AS pendingBytes,
+           SUM(CASE WHEN file_status = 'done' THEN size ELSE 0 END) AS doneBytes,
+           SUM(CASE WHEN file_status <> 'done' THEN size ELSE 0 END) AS pendingBytes,
            SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END) AS favorite,
            SUM(CASE WHEN dup_marked = 1 THEN 1 ELSE 0 END) AS dupMarked
-         FROM assets WHERE linked_to IS NULL`,
+         FROM (SELECT ${this.displayStatus()} AS backup_status, backup_status AS file_status, size, favorite, dup_marked
+           FROM assets WHERE linked_to IS NULL)`,
       )
       .get();
     const dupRow = this.db.prepare('SELECT COUNT(DISTINCT group_id) AS groups, COUNT(*) AS assets FROM duplicates').get();

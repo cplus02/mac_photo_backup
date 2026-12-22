@@ -1,5 +1,5 @@
 'use strict';
-// Browser-only renderer review. No Electron, IPC or real photos; only a temporary synthetic MOV.
+// Browser-only renderer review. No Electron, IPC or real photos; only a temporary synthetic JPEG and MOV.
 // Playwright Inspector overrides even explicit headless mode. Check before importing it.
 if (process.env.PWDEBUG || process.env.npm_config_pwdebug || process.env.npm_package_config_pwdebug) {
   throw new Error('Headless review only: unset PWDEBUG and its npm configuration.');
@@ -46,11 +46,23 @@ async function reviewLivePhoto(page, en, clip) {
     state.assets = [11, 12].map(id => ({ id, kind: id === 11 ? 'live' : 'photo',
       filename: fake.filename + '.HEIC', source_path: fake.root + '/' + fake.filename }));
     openViewer(0);
-  }, { still: path.resolve(__dirname, '../build/icon.png'), clip });
+  }, { still: path.join(path.dirname(clip), 'still.jpg'), clip });
   const live = page.locator('#vCanvas .v-live');
   await live.waitFor();
   assert.equal(await live.getAttribute('title'), en ? 'Play Live Photo (L)' : '播放 Live Photo（L）');
   assert.equal(await page.locator('#vCanvas video').count(), 0);
+  // 首次開啟時縮圖列才出現；符合視窗不能讓大圖或 LIVE 標籤超出可視區。
+  const checkFit = async () => {
+    const gaps = await live.evaluate(button => {
+      const frame = document.querySelector('#vPhoto').getBoundingClientRect();
+      return [button, button.querySelector('span')].map(el => {
+        const box = el.getBoundingClientRect();
+        return Math.min(box.left - frame.left, box.top - frame.top, frame.right - box.right, frame.bottom - box.bottom);
+      });
+    });
+    assert.ok(gaps.every(gap => gap > 0), `Live Photo / LIVE clipped: ${gaps}`);
+  };
+  await checkFit();
   assert.ok(await page.evaluate(() => {
     const title = $('#vTitle'), buttons = $$('.v-head button');
     return title.title === title.textContent && title.scrollWidth > title.clientWidth &&
@@ -59,6 +71,7 @@ async function reviewLivePhoto(page, en, clip) {
   }), 'viewer title and toolbar');
   await live.click();
   await page.waitForFunction(() => $('#vCanvas video.playing')?.currentTime > 0);
+  await checkFit();
   assert.ok(await live.evaluate(b => {
     const img = b.querySelector('img'), video = b.querySelector('video');
     return !video.controls && img.clientWidth === video.clientWidth && img.clientHeight === video.clientHeight;
@@ -237,6 +250,8 @@ async function review(browser, lang, clip) {
   const { makeTempDir, cleanup } = require('../test/helpers/tmpdir');
   const dir = await makeTempDir('pb-review-live-');
   try {
+    await require('sharp')({ create: { width: 1600, height: 1200, channels: 3, background: '#ddd' } })
+      .jpeg().toFile(path.join(dir, 'still.jpg'));
     let clip = path.join(dir, 'Live #1?.MOV');
     try {
       require('node:child_process').execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',

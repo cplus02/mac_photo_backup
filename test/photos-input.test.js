@@ -106,8 +106,78 @@ test('播放型態為靜態照片時不補舊 MOV，確認為 Live Photo 時不�
   update('UPDATE ZASSET SET ZPLAYBACKSTYLE=3 WHERE Z_PK=2');
   db.registerAsset({ ...old, size: 3000 });
   const live = await collectPhotosInput(source, { db });
-  assert.ok(live.downloads.some(item => item.synthetic && item.path === old.source_path));
+  assert.ok(live.downloads.some(item => item.synthetic && item.path === 'photos://QQQQ-0002#paired'));
   assert.ok(live.downloads.some(item => item.path === 'photos://RRRR-0003'));
+});
+
+const nativeLibrary = `ALTER TABLE ZASSET ADD COLUMN ZPLAYBACKSTYLE INTEGER;
+  UPDATE ZASSET SET ZKINDSUBTYPE=2, ZPLAYBACKSTYLE=3 WHERE Z_PK=2;
+  CREATE TABLE ZINTERNALRESOURCE (ZASSET INTEGER, ZRESOURCETYPE INTEGER, ZVERSION INTEGER);
+  INSERT INTO ZINTERNALRESOURCE VALUES (2,3,0),(2,3,0),(2,3,2);`;
+
+test('原生 Live：同 UUID 補 MOV，舊誤配、獨立影片與已完成的主圖保持不變', async t => {
+  const { source, opts, update, calls } = await fixture(t);
+  update(nativeLibrary);
+  const db = require('../core/indexdb').openIndex(':memory:');
+  t.after(() => db.close());
+  db.upsertSource({ ...source, kind: 'photos' });
+  const root = path.join(opts.pictures, 'disk');
+  db.activateTarget(root);
+  const collect = extra => collectPhotosInput(source, { db, ...extra });
+  const input = await collect();
+  const parent = input.available.find(a => a.uuid === 'QQQQ-0002');
+  const video = input.downloads.find(a => a.photoPath === parent.path);
+  assert.equal(parent.kind, 'live');
+  assert.equal(video.path, parent.path + '#paired');
+  assert.equal(video.uuid, parent.uuid);
+  assert.equal(input.available.find(a => a.uuid === 'RRRR-0003').path, 'photos://RRRR-0003');
+  for (const option of [{ includeVideos: false }, { downloadMissing: false }]) {
+    const filtered = await collect(option);
+    assert.ok(!filtered.downloads.some(a => a.photoPath));
+    assert.equal(filtered.available.find(a => a.path === parent.path).kind, 'live');
+  }
+  const save = (item, key) => db.upsertAsset({ source_id: source.id, source_path: key,
+    kind: item.kind, filename: item.filename, size: item.size, dest_path: path.join(root, item.filename), backup_status: 'done' });
+  const photo = save(parent, parent.path);
+  const old = save({ ...video, size: video.filename.length }, parent.path + '#video');
+  db.setLinkedTo(old.id, photo.id);
+  const run = async () => {
+    const next = await collect();
+    const donePaths = db.doneSourcePaths(source.id);
+    return withPhotosDownloads({ ...opts, donePaths }, download => require('../core/backup').runBackupLanes({
+      db, source, root, onlyPending: true, pollMs: 1, ensureTarget: async () => ({ ok: true }),
+      assets: next.available.filter(a => a.path === parent.path), downloads: next.downloads.filter(a => a.photoPath),
+      downloadFn(item) { donePaths.delete(item.path); return download(item); },
+    }));
+  };
+  assert.equal((await run()).copied, 1);
+  assert.equal((await run()).total, 0);
+  assert.deepEqual(calls, [parent.uuid]);
+  const backed = db.findBySourcePath(source.id, video.path);
+  assert.equal(backed.linked_to, photo.id);
+  assert.equal(await fsp.readFile(backed.dest_path, 'utf8'), 'IMG_1001.MOV');
+  assert.deepEqual(db.getAsset(photo.id), photo);
+  assert.equal(db.getAsset(old.id).dest_path, old.dest_path);
+});
+
+test('原生 Live：雙檔只匯出一次，MOV 缺失、空檔或歧義不可當成成功', async t => {
+  const { update, opts, calls, missing } = await fixture(t);
+  update(nativeLibrary);
+  const items = (await missing()).filter(a => a.uuid === 'QQQQ-0002');
+  assert.equal(items.length, 2);
+  const [photo, video] = items;
+  await withPhotosDownloads(opts, async download => {
+    const batch = await download(photo);
+    assert.deepEqual(batch.map(a => a.path), [photo.path, video.path]);
+    assert.deepEqual(await download(video), []);
+    assert.deepEqual(calls, [photo.uuid]);
+  });
+  for (const files of [['IMG_1001.HEIC'], ['IMG_1001.MOV', 'OTHER.MOV'], ['IMG_1001.MP4']]) {
+    opts.files = files;
+    await withPhotosDownloads(opts, async download => assert.equal(await download(video), null));
+  }
+  opts.exec = script => fsp.writeFile(path.join(script.match(/POSIX file "([^"]+)"/)[1], video.filename), '');
+  await withPhotosDownloads(opts, async download => assert.equal(await download(video), null));
 });
 
 test('舊索引的非 MOV、不同檔名或 PNG 不得單靠 #video 還原 Live Photo', async t => {

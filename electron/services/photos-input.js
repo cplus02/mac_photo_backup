@@ -27,8 +27,8 @@ function isLivePair(photo, video) {
   return /\.(heic|jpe?g)$/i.test(photo) && /\.mov$/i.test(video) && stem(photo) === stem(video);
 }
 
-function syntheticVideo(item, filename, size) {
-  return { ...item, path: item.path + '#video', photoPath: item.path, kind: 'video',
+function syntheticVideo(item, filename, size, nativeLive = false) {
+  return { ...item, path: item.path + (nativeLive ? '#paired' : '#video'), nativeLive, photoPath: item.path, kind: 'video',
     archiveMeta: liveArchiveMeta(item), filename, relPath: filename, ext: '.mov',
     width: null, height: null, size, synthetic: true };
 }
@@ -41,7 +41,7 @@ async function collectPhotosInput(source, {
   const list = photos.listLibraryCandidates(lib.path);
   const sourceId = source.id;
   onEvent({ type: 'library', sourceId, total: list.length });
-  const available = [], downloads = [], entries = [], staleLivePhotos = [];
+  const available = [], downloads = [], entries = [], staleLivePhotos = [], nativeVideos = [];
   // 舊索引可能把同名但異日的獨立影片記成 #video。只在檔名、大小能唯一對上時採信其日期。
   const knownVideos = new Map(), independentDates = new Map();
   if (db && includeVideos) {
@@ -62,6 +62,17 @@ async function collectPhotosInput(source, {
     const item = descriptor(asset, source.label);
     if (!includeVideos) item.skipCompanion = true;
     entries.push({ item, file: asset.originalPath });
+    if (asset.nativeLive) {
+      // 原生配對影片和照片共用 UUID，不能沿用舊 #video（可能是同名的獨立影片）。
+      // 內部資源包含多種解析度，不能用預覽大小判斷已備份的原始 MOV 版本。
+      const video = syntheticVideo(item, path.parse(item.filename).name + '.MOV', 0, true);
+      nativeVideos.push(video);
+      if (includeVideos) {
+        item.companion = video;
+        entries.push({ item: video, file: null });
+      }
+      continue;
+    }
     const known = knownVideos.get(item.path + '#video');
     const independentDate = known && independentDates.get(videoKey(known));
     const dateConflict = independentDate && item.date && independentDate !== item.date;
@@ -99,7 +110,7 @@ async function collectPhotosInput(source, {
     if (item.companion && !missing.has(item.companion.path)) delete item.companion;
   }
   onEvent({ type: 'library', sourceId, total: list.length, available: available.length, missing: downloads.length, skipped });
-  return { available, downloads, staleLivePhotos };
+  return { available, downloads, staleLivePhotos, nativeVideos };
 }
 
 async function assetFromDownload(item, filePath, stat) {
@@ -161,18 +172,24 @@ async function withPhotosDownloads({ pictures, sourceId, includeVideos = true, d
       if (!res.ok && /\bENOSPC\b/.test(res.error)) throw Object.assign(new Error(res.error), { code: 'ENOSPC' });
       if (!res.ok) return fail(res.error || 'unknown');
       const candidates = res.files.filter(f => VIDEO_EXT.has(path.extname(f.name).toLowerCase()) === (item.kind === 'video'));
-      const primary = candidates.find(f => f.name.toLowerCase() === item.filename.toLowerCase()) ||
+      // 每個匯出目錄只含一個 UUID。原生配對只認這次匯出的唯一非空 MOV，
+      // 不跨資產猜檔名（Photos 可能把照片與影片分別改名）。
+      const movies = res.files.filter(f => /\.mov$/i.test(f.name));
+      const nativeMovie = movies.length === 1 && movies[0].size > 0 ? movies[0] : null;
+      const primary = item.nativeLive ? nativeMovie :
+        candidates.find(f => f.name.toLowerCase() === item.filename.toLowerCase()) ||
         (!item.synthetic && candidates.length === 1 ? candidates[0] : null);
       if (!primary) return fail('exported-file-mismatch');
       const pairs = [[item, primary]];
-      const videoPath = item.path + '#video';
-      const mov = res.files.find(f => isLivePair(primary.name, f.name) &&
+      const videoPath = item.companion?.path || item.path + '#video';
+      const mov = item.companion?.nativeLive ? nativeMovie : res.files.find(f => isLivePair(primary.name, f.name) &&
         (!item.companion || stem(f.name) === stem(item.companion.filename)));
       if (includeVideos && !item.skipCompanion && mov &&
-          // 無獨立影片列時，照片是唯一補回 MOV 的機會，不能採用換碟前的快照。
-          (!item.companion || item.companion.synthetic || !donePaths.has(videoPath)) && !delivered.has(videoPath) &&
+          // 舊式合成影片仍需靠主圖匯出；原生配對另有自己的補檔項目。
+          (!item.companion || (item.companion.synthetic && !item.companion.nativeLive) || !donePaths.has(videoPath)) &&
+          !delivered.has(videoPath) &&
           (item.kind !== 'live' || item.companion)) {
-        // 沒有獨立影片列時，只有同次匯出的同名 MOV 能建立新身分。
+        // 未宣告配對的舊圖庫只接受同次匯出的同名 MOV。
         const video = item.companion || syntheticVideo(item, mov.name, mov.size);
         pairs[0][0] = { ...item, kind: 'live' };
         pairs.push([video, mov]);

@@ -184,6 +184,15 @@ function loadRows(db) {
     cols.push('NULL AS "make"', 'NULL AS "model"');
   }
 
+  // 一次建立原始 MOV 的資產集合；同一資產即使有多筆資源，也只輸出一列。
+  const resources = tableColumns(db, 'ZINTERNALRESOURCE');
+  if (a.has('ZKIND') && a.has('ZKINDSUBTYPE') && resources.has('ZASSET') && resources.has('ZRESOURCETYPE')) {
+    const filters = ['ZRESOURCETYPE = 3', 'ZASSET IS NOT NULL'];
+    if (resources.has('ZVERSION')) filters.push('ZVERSION = 0');
+    if (resources.has('ZTRASHEDSTATE')) filters.push('COALESCE(ZTRASHEDSTATE, 0) = 0');
+    cols.push(`a.Z_PK IN (SELECT ZASSET FROM ZINTERNALRESOURCE WHERE ${filters.join(' AND ')}) AS hasLiveResource`);
+  }
+
   const joins = [];
   if (hasAA && aa.has('ZASSET')) joins.push('LEFT JOIN ZADDITIONALASSETATTRIBUTES aa ON aa."ZASSET" = a."Z_PK"');
   if (hasEA && ea.has('Z_PK')) joins.push('LEFT JOIN ZEXTENDEDATTRIBUTES ea ON ea."Z_PK" = a."ZEXTENDEDATTRIBUTES"');
@@ -197,9 +206,12 @@ function loadRows(db) {
   return db.prepare(sql).all();
 }
 
-// 對照 PHAssetPlaybackStyle。僅用於判斷是否補抓舊索引的 MOV；欄位缺漏或其他型態不推斷。
+// 有資源資訊時以同一筆資產為準；舊圖庫無法判定時才允許按檔名與時間配對。
 function livePhotoHint(row) {
-  if (row.playbackStyle === 3) return true;
+  if (row.hasLiveResource !== undefined) {
+    return row.mediaKind === 0 && row.kindSubtype === 2 && row.hasLiveResource === 1;
+  }
+  if (row.kindSubtype === 2 || row.playbackStyle === 3) return true;
   if (row.playbackStyle === 1 && row.kindSubtype === 0) return false;
   return null;
 }
@@ -208,6 +220,7 @@ function toAsset(row, libraryPath, deferStat) {
   const filename = displayFilename(row);
   const mediaKind = numOrNull(row.mediaKind);
   const kind = kindFor({ filename, uti: row.uti, mediaKind });
+  const liveHint = kind === 'photo' ? livePhotoHint(row) : null;
   const dir = row.directory === null || row.directory === undefined ? '' : String(row.directory);
   const originalPath = row.filename
     ? path.join(libraryPath, ORIGINALS_DIR, dir, String(row.filename))
@@ -229,21 +242,22 @@ function toAsset(row, libraryPath, deferStat) {
       width: numOrNull(row.width),
       height: numOrNull(row.height),
       size: numOrNull(row.origSize),
-      kind,
+      kind: liveHint ? 'live' : kind,
+      ...(liveHint ? { nativeLive: true } : {}),
       originalPath: deferStat || hasOriginal ? originalPath : null,
       hasOriginal,
       liveVideo: null,
-      ...(deferStat ? { livePhotoHint: livePhotoHint(row) } : {}),
+      ...(deferStat ? { livePhotoHint: liveHint } : {}),
     },
     createdMs,
-    stem: pairKey(filename || (row.filename ? String(row.filename) : null)),
+    stem: liveHint === null ? pairKey(filename) : null,
     mediaKind,
   };
 }
 
 /**
  * 列出圖庫資產（同步、唯讀）。
- * Live Photo 的照片 + 同名 MOV 合成單筆 kind:'live'（MOV 併入 liveVideo，不再單獨列出）。
+ * 原生 Live Photo 標記 nativeLive，liveVideo 為 null；舊圖庫才將配對的 MOV 併入 liveVideo。
  * @param {string} libraryPath .photoslibrary 目錄或 Photos.sqlite 路徑
  * @returns {Array<object>}
  */
