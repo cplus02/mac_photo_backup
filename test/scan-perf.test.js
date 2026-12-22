@@ -39,6 +39,16 @@ test('同版本重用完整 EXIF，重新判斷 Live、標籤；變更版本、�
   assert.equal(reads(), 5);
 });
 
+test('資料夾 Live Photo 辨識大寫副檔名，配對影片保留原生播放器', async t => {
+  const root = await makeTempDir('pb-live-');
+  t.after(() => cleanup(root));
+  for (const name of ['IMG_1.HEIC', 'img_1.mov', 'IMG_1.dng']) await fsp.writeFile(path.join(root, name), 'fixture');
+  const files = await scanWithMeta(root);
+  assert.deepEqual(Object.fromEntries(files.map(item => [item.filename, item.kind])), {
+    'IMG_1.HEIC': 'live', 'img_1.mov': 'video', 'IMG_1.dng': 'raw',
+  });
+});
+
 test('描述階段會讓出事件迴圈，取消後停止', async t => {
   const controller = new AbortController();
   t.mock.method(fsp, 'readdir', async () => Array.from({ length: 500 }, (_, i) => ({

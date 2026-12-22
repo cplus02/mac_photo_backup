@@ -528,6 +528,27 @@ class Index {
     );
   }
 
+  /** 僅查同來源、同目錄的索引；有多個候選時不猜哪一支才是伴隨影片。 */
+  findFolderLiveVideo(photo) {
+    const { livePairs } = require('./kind');
+    const dir = path.dirname(photo.source_path);
+    const prefix = path.join(dir, '/');
+    // 利用 (source_id, source_path) 索引限定前綴；'0' 是 '/' 的下一個字元。
+    const rows = this.db.prepare(`SELECT id, source_path FROM assets WHERE source_id = ?
+      AND source_path >= ? AND source_path < ? AND lower(substr(source_path, -4)) IN ('.mov', '.mp4')
+      AND instr(substr(source_path, length(?) + 1), '/') = 0`)
+      .iterate(photo.source_id, prefix, prefix.slice(0, -1) + '0', prefix);
+    const stem = path.parse(photo.source_path).name.toLowerCase();
+    let match = null;
+    for (const row of rows) {
+      if (path.parse(row.source_path).name.toLowerCase() !== stem) continue;
+      if (!livePairs([photo.source_path, row.source_path]).size) continue;
+      if (match) return null;
+      match = row;
+    }
+    return match ? this.getAsset(match.id) : null;
+  }
+
   /** 已備份的來源識別：備份流程用來只挑「還沒備份」的項目，避免每次重掃整庫。 */
   doneSourcePaths(sourceId) {
     const rows = this.db
@@ -673,6 +694,21 @@ class Index {
     return sourceId
       ? this.db.prepare("SELECT * FROM assets WHERE backup_status = 'failed' AND source_id = ?").all(sourceId)
       : this.db.prepare("SELECT * FROM assets WHERE backup_status = 'failed'").all();
+  }
+
+  /** 按鈕與重試共用最近一次掃描的配對狀態；不改寫舊目標或歷史失敗紀錄。 */
+  listRetryPaths(sourceId, includeVideos = true) {
+    const where = ["a.backup_status = 'failed'"];
+    if (sourceId) where.push('a.source_id = ?');
+    if (!includeVideos) where.push("a.kind IS NOT 'video'");
+    // 解除 Live 配對後，獨立影片有自己的來源路徑，不能再要求照片匯出舊 #video。
+    where.push(`NOT EXISTS (
+      SELECT 1 FROM assets p WHERE p.id = a.linked_to AND p.source_id = a.source_id
+        AND p.source_path LIKE 'photos://%' AND a.source_path = p.source_path || '#video'
+        AND a.kind = 'video' AND p.kind <> 'live'
+    )`);
+    return this.db.prepare(`SELECT a.source_path FROM assets a WHERE ${where.join(' AND ')}`)
+      .all(...(sourceId ? [sourceId] : [])).map(row => row.source_path);
   }
 
   markMissing(id) {

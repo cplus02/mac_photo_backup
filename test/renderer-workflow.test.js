@@ -184,6 +184,22 @@ test('retry cannot start a second query or cancel a backup while querying failur
   assert.equal(state.busy, false);
 });
 
+test('切換納入影片後立即更新重試筆數與按鈕狀態', async () => {
+  let videos = true;
+  const { app, get } = renderer({
+    settings: { patch(next) { videos = next.includeVideos; return next; } },
+    assets: { failed(id) { return videos && id === 1 ? 5 : 0; } },
+  });
+  const button = get('#btnRetryFailed');
+  button.dataset = {};
+  await app.saveSettingsPatch({ includeVideos: false });
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, '↻ 重試失敗');
+  await app.saveSettingsPatch({ includeVideos: true });
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, '↻ 重試失敗 (5)');
+});
+
 test('retry skips clean, disabled and one-shot sources without resetting any failures', async () => {
   const calls = [];
   const failures = new Map([[1, 1], [2, 0], [3, 4], [4, 5]]);

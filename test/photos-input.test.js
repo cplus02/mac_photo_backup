@@ -84,6 +84,32 @@ test('舊 #video 不把異日的獨立影片配回照片，雲端影片仍以自
   assert.equal(companion.size, 3000);
 });
 
+test('播放型態為靜態照片時不補舊 MOV，確認為 Live Photo 時不受同名獨立影片干擾', async t => {
+  const { source, opts, update } = await fixture(t);
+  const db = require('../core/indexdb').openIndex(path.join(opts.pictures, 'index.db'));
+  t.after(() => db.close());
+  db.upsertSource({ ...source, kind: 'photos' });
+  const old = { source_id: source.id, source_path: 'photos://QQQQ-0002#video',
+    filename: 'IMG_1001.MOV', kind: 'video', size: 1024 };
+  db.registerAsset(old);
+  update(`ALTER TABLE ZASSET ADD COLUMN ZPLAYBACKSTYLE INTEGER;
+    UPDATE ZASSET SET ZPLAYBACKSTYLE=1 WHERE Z_PK=2;
+    UPDATE ZASSET SET ZDATECREATED=ZDATECREATED+172800, ZDIRECTORY='missing' WHERE Z_PK=3`);
+  const still = await collectPhotosInput(source, { db });
+  assert.equal(still.available.find(item => item.uuid === 'QQQQ-0002').kind, 'photo');
+  assert.deepEqual(still.downloads.filter(item => item.kind === 'video').map(item => item.path), ['photos://RRRR-0003']);
+
+  // 缺播放資訊時保守保留補抓；明確的 Live Photo 即使碰到同名同大小影片也要補。
+  update('UPDATE ZASSET SET ZPLAYBACKSTYLE=NULL WHERE Z_PK=2');
+  const unknown = await collectPhotosInput(source, { db });
+  assert.ok(unknown.downloads.some(item => item.path === old.source_path));
+  update('UPDATE ZASSET SET ZPLAYBACKSTYLE=3 WHERE Z_PK=2');
+  db.registerAsset({ ...old, size: 3000 });
+  const live = await collectPhotosInput(source, { db });
+  assert.ok(live.downloads.some(item => item.synthetic && item.path === old.source_path));
+  assert.ok(live.downloads.some(item => item.path === 'photos://RRRR-0003'));
+});
+
 test('舊索引的非 MOV、不同檔名或 PNG 不得單靠 #video 還原 Live Photo', async t => {
   const { source, opts, update } = await fixture(t);
   const db = require('../core/indexdb').openIndex(path.join(opts.pictures, 'index.db'));
@@ -233,7 +259,7 @@ async function laneFixture(t) {
   const source = db.upsertSource({ ...library, kind: 'photos' });
   const run = async (disk, { failedOnly, ...extra } = {}) => {
     const input = await collectPhotosInput(source, { db });
-    const failed = failedOnly && new Set(db.listFailed(source.id).map(row => row.source_path));
+    const failed = failedOnly && new Set(db.listRetryPaths(source.id));
     const downloads = input.downloads.filter(item => item.kind !== 'raw' && (!failed || failed.has(item.path)));
     if (downloads[0]?.path === photo.path) downloads[0].size = photo.size;
     const donePaths = db.doneSourcePaths(source.id);

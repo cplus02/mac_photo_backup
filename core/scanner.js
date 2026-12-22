@@ -125,9 +125,9 @@ async function scanWithMeta(root, options = {}) {
       deadline = performance.now() + 8;
     }
     if (options.signal?.aborted) break;
-    const dirKey = path.join(path.dirname(file.relPath), path.basename(file.relPath, file.ext)).toLowerCase();
+    const dirKey = path.join(path.dirname(file.relPath), path.parse(file.relPath).name).toLowerCase();
     const meta = await describeFile(file, { sourceLabel: options.sourceLabel, previous, next });
-    if (live.has(dirKey)) meta.kind = 'live';
+    if (meta.kind === 'photo' && file.ext !== '.png' && live.has(dirKey)) meta.kind = 'live';
     assets.push({ ...file, ...meta });
     if (options.onProgress) options.onProgress({ described: assets.length, total: files.length });
   }

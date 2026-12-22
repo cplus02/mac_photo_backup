@@ -298,6 +298,16 @@ button{cursor:pointer}
 .v-photo{overflow:auto;flex:1;min-width:0;min-height:0}
 .v-canvas{display:flex;align-items:center;justify-content:center;min-width:100%;min-height:100%}
 .v-canvas img,.v-canvas video{margin:auto;border-radius:10px;display:block}
+.v-live{position:relative;flex:none;margin:auto;padding:0;border:0;border-radius:10px;background:transparent;cursor:pointer}
+.v-live video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;opacity:0}
+.v-live video.playing{opacity:1}
+.v-live span{position:absolute;top:10px;left:10px;display:flex;align-items:center;gap:7px;height:26px;padding:0 10px;
+ border-radius:13px;background:rgba(0,0,0,.65);color:white;font-size:11px;font-weight:650;letter-spacing:.06em;pointer-events:none}
+.v-live span::before{content:'';width:10px;height:10px;border:1px solid;border-radius:50%;outline:1px dotted;outline-offset:2px;
+ background:radial-gradient(circle,currentColor 2px,transparent 3px)}
+.v-live:hover span,.v-live:active span{background:rgba(0,0,0,.85)}
+.v-live[aria-pressed=true] span{color:#ffda55}
+.v-live:disabled{cursor:default}.v-live:disabled span{color:#ccc;text-decoration:line-through}
 .ctx{position:fixed;z-index:80;background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow-m);padding:5px;min-width:176px}
 .ctx[hidden]{display:none}
 .ctx-item{display:block;width:100%;text-align:left;border:none;background:none;padding:6px 10px;border-radius:7px;font-size:12.5px;white-space:nowrap}
@@ -359,7 +369,7 @@ select.sortsel,#langSel{
 .fp-actions{justify-content:flex-end;grid-column:1 / -1}
 
 /* 磚塊上的最愛快捷鍵：滑過才出現，不干擾選取 */
-.tile .favbtn{position:absolute;top:6px;right:6px;width:22px;height:22px;border-radius:50%;border:none;background:rgba(0,0,0,.45);color:#fff;font-size:12px;line-height:1;display:grid;place-items:center;opacity:0;transition:opacity .12s;z-index:2}
+.tile .favbtn{position:absolute;top:6px;right:6px;width:22px;height:22px;padding:0;border-radius:50%;border:none;background:rgba(0,0,0,.45);color:#fff;font-size:12px;line-height:1;display:grid;place-items:center;opacity:0;transition:opacity .12s;z-index:2}
 .tile:hover .favbtn,.tile .favbtn.on{opacity:1}
 .tile .favbtn.on{background:rgba(220,59,64,.9)}
 .tile .favbtn:hover{background:rgba(0,0,0,.65)}

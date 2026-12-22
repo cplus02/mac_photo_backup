@@ -45,12 +45,125 @@ async function harness(settings = { backupRoot: '/A', backupVolumeUUID: 'a' }, i
   return { invoke, deps, db, source, targets, timers, settings, events, api: electron.api };
 }
 
+async function liveHarness(t) {
+  const db = require('../core/indexdb').openIndex(':memory:');
+  t.after(() => db.close());
+  db.setSetting('settings', { backupRoot: '/A', backupVolumeUUID: 'a' });
+  const { api, deps } = await harness(undefined, db);
+  const files = new Set();
+  const fs = deps['node:fs/promises'];
+  fs.lstat = async file => ({ isFile: () => files.has(file) });
+  fs.realpath = async file => file;
+  const add = (source, file, kind, dest) => db.upsertAsset({ source_id: source.id, source_path: file,
+    filename: file.split('/').pop(), kind, dest_path: dest, backup_status: dest ? 'done' : 'pending' });
+  return { db, api, deps, files, add };
+}
+
+test('liveVideo：Photos 只認同來源、精確 #video 且已連結、已備份的本機影片', async t => {
+  const { db, api, deps, files, add } = await liveHarness(t);
+  const src = db.upsertSource({ kind: 'photos', path: '/Library' });
+  const other = db.upsertSource({ kind: 'photos', path: '/Other' });
+  const photo = add(src, 'photos://uuid', 'live');
+  const lookup = () => api.assets.liveVideo(photo.id);
+  const dest = '/A/renamed.MOV';
+  files.add(dest);
+  for (const [source, file] of [[src, 'photos://other#video'], [other, 'photos://uuid#video']]) {
+    db.setLinkedTo(add(source, file, 'video', dest).id, photo.id);
+  }
+  assert.equal(await lookup(), null);
+  const video = add(src, 'photos://uuid#video', 'video', dest);
+  assert.equal(await lookup(), null);
+  db.setLinkedTo(video.id, photo.id);
+  assert.equal(await lookup(), dest);
+  files.clear();
+  assert.equal(await lookup(), null);
+  files.add(dest);
+  deps['../core/volume'].volumeInfo = async () => ({ ok: true, uuid: 'wrong' });
+  assert.equal(await lookup(), null);
+  deps['../core/volume'].volumeInfo = async () => ({ ok: true, uuid: 'a' });
+  files.add('/A/still.jpg');
+  for (const change of ["kind='live'", "backup_status='pending'", "missing_at='now'", "dest_path='/A/still.jpg'"]) {
+    db.db.exec(`UPDATE assets SET ${change} WHERE id=${video.id}`);
+    assert.equal(await lookup(), null);
+    add(src, video.source_path, 'video', dest);
+  }
+  add(src, photo.source_path, 'photo');
+  assert.equal(await lookup(), null);
+  assert.equal(await api.assets.liveVideo('1'), null);
+});
+
+test('liveVideo：資料夾只接受同目錄唯一已索引 MOV/MP4；來源離線才用現行目標', async t => {
+  const { db, api, files, add } = await liveHarness(t);
+  const src = db.upsertSource({ kind: 'folder', path: '/src' });
+  const other = db.upsertSource({ kind: 'folder', path: '/src/sub' });
+  const photo = add(src, '/src/sub/IMG_1.HEIC', 'live');
+  const lookup = () => api.assets.liveVideo(photo.id);
+  const file = '/src/sub/img_1.MoV';
+  files.add(file);
+  add(other, file, 'video');
+  add(src, '/src/sub/nested/IMG_1.MOV', 'video');
+  add(src, '/src/sub/IMG_1.m4v', 'video');
+  assert.equal(await lookup(), null);
+  const video = add(src, file, 'live');
+  assert.equal(await lookup(), file);
+  assert.equal(await api.assets.liveVideo(video.id), null);
+  db.setLinkedTo(video.id, 999);
+  assert.equal(await lookup(), null);
+  db.setLinkedTo(video.id, null);
+  files.clear();
+  const dest = '/A/renamed.mov';
+  files.add(dest);
+  add(src, file, 'video', dest);
+  assert.equal(await lookup(), dest);
+  await api.settings.patch({ backupRoot: '/B' });
+  assert.equal(await lookup(), null);
+  files.add(file);
+  const mp4 = '/src/sub/IMG_1.mp4';
+  add(src, mp4, 'video');
+  assert.equal(await lookup(), null);
+  db.db.prepare('DELETE FROM assets WHERE id=?').run(video.id);
+  files.add(mp4);
+  assert.equal(await lookup(), mp4);
+});
+
+test('重試筆數排除重掃後不再配對的舊 MOV，保留真 Live Photo、獨立影片與歷史紀錄', async t => {
+  const { db, api, deps } = await liveHarness(t);
+  const source = db.upsertSource({ kind: 'photos', path: '/Library' });
+  const add = (path, kind, status) => db.upsertAsset({ source_id: source.id, source_path: path,
+    filename: kind === 'video' ? 'IMG.MOV' : 'IMG.JPG', kind, backup_status: status,
+    dest_path: status === 'done' ? '/A/' + path.slice(9) + '.JPG' : null });
+  const stale = add('photos://old', 'live', 'done');
+  const current = add('photos://current', 'live', 'done');
+  for (const parent of [stale, current]) {
+    db.setLinkedTo(add(parent.source_path + '#video', 'video', 'failed').id, parent.id);
+  }
+  add('photos://standalone', 'video', 'failed');
+  add('photos://still', 'photo', 'failed');
+  const count = () => api.assets.failed(source.id);
+  assert.equal(await count(), 4);
+  add(stale.source_path, 'photo', 'done');
+  assert.equal(await count(), 3);
+  const expected = ['photos://current#video', 'photos://standalone', 'photos://still'];
+  deps.collect = () => ({ available: expected.map(path => ({ path })), downloads: [] });
+  deps.backup = ({ assets }) => assets.map(item => item.path);
+  const retry = async () => (await api.backupStart({ sourceId: source.id, failedOnly: true })).summary;
+  assert.deepEqual(await retry(), expected);
+  await api.settings.patch({ includeVideos: false });
+  assert.equal(await count(), 1);
+  assert.deepEqual(await retry(), ['photos://still']);
+  await api.settings.patch({ includeVideos: true });
+  assert.equal(await count(), 3);
+  add(current.source_path, 'photo', 'done');
+  assert.equal(await count(), 2);
+  assert.equal(db.listFailed(source.id).length, 4);
+});
+
 test('preload 重試只送出失敗的本機與雲端項目，不帶出待備份的伴隨影片', async () => {
   const { api, deps, db, source } = await harness();
   source.kind = 'photos';
-  db.listFailed = id => {
+  db.listRetryPaths = id => {
     assert.equal(id, 1);
-    return [{ source_path: 'local' }, { source_path: 'cloud' }];
+    return ['local', 'cloud'];
   };
   deps.collect = () => ({ available: [{ path: 'local' }, { path: 'pending' }],
     downloads: [{ path: 'cloud' }, { path: 'cloud#video' }, { path: 'new' }] });
@@ -63,14 +176,14 @@ test('preload 重試只送出失敗的本機與雲端項目，不帶出待備份
   };
   const retry = () => api.backupStart({ sourceId: 1, failedOnly: true });
   assert.equal((await retry()).summary.total, 2);
-  db.listFailed = () => [{ source_path: 'cloud#video' }];
+  db.listRetryPaths = () => ['cloud#video'];
   deps.backup = ({ assets, downloads }) => {
     assert.deepEqual(assets, []);
     assert.deepEqual(downloads.map(item => item.path), ['cloud#video']);
     return { total: 1 };
   };
   assert.equal((await retry()).summary.total, 1);
-  db.listFailed = () => [];
+  db.listRetryPaths = () => [];
   assert.equal((await retry()).summary.total, 0);
 });
 

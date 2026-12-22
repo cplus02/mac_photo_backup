@@ -1,5 +1,5 @@
 'use strict';
-// Browser-only renderer review. No Electron, IPC, filesystem-backed fixtures or real photos.
+// Browser-only renderer review. No Electron, IPC or real photos; only a temporary synthetic MOV.
 // Playwright Inspector overrides even explicit headless mode. Check before importing it.
 if (process.env.PWDEBUG || process.env.npm_config_pwdebug || process.env.npm_package_config_pwdebug) {
   throw new Error('Headless review only: unset PWDEBUG and its npm configuration.');
@@ -34,7 +34,56 @@ function preload(lang) {
   window.confirm = () => true;
 }
 
-async function review(browser, lang) {
+async function reviewLivePhoto(page, en, clip) {
+  await page.evaluate(({ still, clip }) => {
+    window.api.assets.preview = async () => still;
+    window.api.assets.liveVideo = async () => clip;
+    state.assets = [11, 12].map(id => ({ id, kind: id === 11 ? 'live' : 'photo',
+      filename: fake.filename + '.HEIC', source_path: fake.root + '/' + fake.filename }));
+    openViewer(0);
+  }, { still: path.resolve(__dirname, '../build/icon.png'), clip });
+  const live = page.locator('#vCanvas .v-live');
+  await live.waitFor();
+  assert.equal(await live.getAttribute('title'), en ? 'Play Live Photo (L)' : '播放 Live Photo（L）');
+  assert.equal(await page.locator('#vCanvas video').count(), 0);
+  assert.ok(await page.evaluate(() => {
+    const title = $('#vTitle'), buttons = $$('.v-head button');
+    return title.title === title.textContent && title.scrollWidth > title.clientWidth &&
+      getComputedStyle(title).textOverflow === 'ellipsis' && buttons.every(b => b.offsetHeight === buttons[0].offsetHeight &&
+        b.offsetTop === buttons[0].offsetTop && b.getBoundingClientRect().right <= innerWidth && b.scrollWidth <= b.clientWidth);
+  }), 'viewer title and toolbar');
+  await live.click();
+  await page.waitForFunction(() => $('#vCanvas video.playing')?.currentTime > 0);
+  assert.ok(await live.evaluate(b => {
+    const img = b.querySelector('img'), video = b.querySelector('video');
+    return !video.controls && img.clientWidth === video.clientWidth && img.clientHeight === video.clientHeight;
+  }));
+  await page.waitForSelector('#vCanvas video', { state: 'detached' });
+  assert.ok(await live.locator('img').isVisible());
+  await page.keyboard.press('l');
+  await page.waitForSelector('#vCanvas video.playing');
+  await page.keyboard.press('l');
+  assert.equal(await live.locator('video').count(), 0);
+  await live.click();
+  await page.keyboard.press('ArrowRight');
+  await page.waitForSelector('#vCanvas > img');
+  assert.equal(await live.count(), 0);
+  await page.evaluate(() => { window.api.assets.liveVideo = async () => null; });
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForSelector('#vCanvas > img');
+  assert.equal(await live.count(), 0);
+  await page.evaluate(path => { window.api.assets.liveVideo = async () => path; renderViewer(); }, clip + '.missing');
+  await live.click();
+  await page.waitForSelector('.v-live:disabled');
+  assert.ok(await live.locator('img').isVisible());
+  await page.evaluate(path => { window.api.assets.liveVideo = async () => path; renderViewer(); }, clip);
+  await live.click();
+  await page.waitForSelector('#vCanvas video.playing');
+  await page.keyboard.press('Space');
+  assert.equal(await page.locator('#viewer.open, #vCanvas video').count(), 0);
+}
+
+async function review(browser, lang, clip) {
   const page = await browser.newPage({ viewport: { width: 1040, height: 640 } });
   page.setDefaultTimeout(3000);
   const errors = [];
@@ -46,6 +95,18 @@ async function review(browser, lang) {
   const check = (value, msg) => { if (!value) errors.push(msg); };
   const label = () => page.locator('#progLabel').getAttribute('title');
   check(await page.locator('.meta span').first().evaluate(el => el.title === fake.filename && el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis'), 'filename');
+  await page.evaluate(() => { window.api.assets.setFavorite = async () => {}; });
+  const star = page.locator('#gridRoot .tile .favbtn').first();
+  for (const icon of ['fa-regular', 'fa-solid']) {
+    await star.hover();
+    const offset = await star.evaluate(async (button, icon) => {
+      await document.fonts.ready;
+      const b = button.getBoundingClientRect(), i = button.querySelector('.' + icon).getBoundingClientRect();
+      return [i.x + i.width / 2 - b.x - b.width / 2, i.y + i.height / 2 - b.y - b.height / 2];
+    }, icon);
+    check(offset.every(px => Math.abs(px) < 0.1), `${icon} star offset: ${offset}`);
+    await star.click();
+  }
   await page.evaluate(() => fake.dbEvent({ type: 'scan_error', operation: 'hash', path: fake.root + '/' + fake.filename, code: 'EACCES' }));
   check(await page.locator('#logBox').evaluate(el => el.textContent.includes(fake.root + '/' + fake.filename + ' EACCES')), 'missing rebuild scan error details');
   await page.click('[data-tab=sources]');
@@ -148,6 +209,7 @@ async function review(browser, lang) {
     return box.scrollWidth <= box.clientWidth && [...box.querySelectorAll('#dashSpaceNote, [data-dest-path], .src-sub')].every(el =>
       el.title === el.textContent && el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis');
   }), 'dashboard overflow or tooltip');
+  if (clip) await reviewLivePhoto(page, en, clip);
   await page.setViewportSize({ width: 1181, height: 640 });
   await page.click('[data-tab=sources]');
   await inspect();
@@ -157,7 +219,20 @@ async function review(browser, lang) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ headless: true, channel: process.env.CHROME_CHANNEL || 'chrome' });
-  try { for (const lang of ['zh', 'en']) await review(browser, lang); }
-  finally { await browser.close(); }
+  const { makeTempDir, cleanup } = require('../test/helpers/tmpdir');
+  const dir = await makeTempDir('pb-review-live-');
+  try {
+    let clip = path.join(dir, 'Live #1?.MOV');
+    try {
+      require('node:child_process').execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
+        'testsrc=size=320x320:rate=15:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip]);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      clip = null;
+      console.log('SKIP Live Photo: ffmpeg unavailable');
+    }
+    const browser = await chromium.launch({ headless: true, channel: process.env.CHROME_CHANNEL || 'chrome' });
+    try { for (const lang of ['zh', 'en']) await review(browser, lang, clip); }
+    finally { await browser.close(); }
+  } finally { cleanup(dir); }
 })().catch(err => { console.error(err); process.exitCode = 1; });

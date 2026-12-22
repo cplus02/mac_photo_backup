@@ -64,7 +64,7 @@ function fmtDuration(startIso, endIso) {
   const s = Math.round(ms / 1000);
   return s >= 60 ? Math.floor(s / 60) + 'm ' + (s % 60) + 's' : s + 's';
 }
-const fileUrl = (p) => 'file://' + encodeURI(p).replace(/#/g, '%23');
+const fileUrl = (p) => 'file://' + encodeURI(p).replace(/#/g, '%23').replace(/\?/g, '%3F');
 
 function setText(sel, text) {
   $$(sel).forEach((node) => {
@@ -96,15 +96,7 @@ async function refreshAll() {
     window.api.runs(),
   ]);
   state.settings = settings;
-  retryTargets(sources)
-    .then(({ count: n }) => {
-      const btn = $('#btnRetryFailed');
-      if (!btn) return;
-      btn.className = 'btn' + (n ? ' warn' : '');
-      renderRetryLabel(n);
-      btn.disabled = n === 0;
-    })
-    .catch(() => {});
+  refreshRetryButton(sources);
   state.ruleDraft = { segments: JSON.parse(JSON.stringify(settings.ruleTemplate.segments)), active: 0 };
   state.target = target;
   state.sources = sources;
@@ -799,13 +791,15 @@ function openViewer(index) {
 function closeViewer() {
   if (!state.viewer.open) return;
   state.viewer.open = false;
+  renderToken++;
+  stopViewerVideo();
   $('#viewer').classList.remove('open');
   renderGrid();
   // 等淡出結束再清掉大圖（.2s 轉場 + 緩衝），避免關閉瞬間閃一下空白
   setTimeout(() => {
     if (state.viewer.open) return;
     const canvas = $('#vCanvas');
-    $$('img,video', canvas).forEach((n) => n.remove());
+    $$('.v-live,img,video', canvas).forEach((n) => n.remove());
     const ph = $('#vPh');
     if (ph) {
       ph.hidden = false;
@@ -827,18 +821,72 @@ function step(delta) {
 
 let renderToken = 0; // 快速開關／切換時，避免前一次的非同步載入又塞一張圖進來
 
+function stopViewerVideo() {
+  const video = $('#vCanvas video');
+  if (!video) return;
+  video.pause();
+  video.remove();
+  video.removeAttribute('src');
+  video.load();
+}
+
+// 靜態圖固定尺寸；使用者主動播放時才載入配對影片，不在縮圖或切換時自動播放。
+async function enableLivePhoto(id, img, token) {
+  let path;
+  try { path = await window.api.assets.liveVideo(id); } catch { return; }
+  if (!path || token !== renderToken || !state.viewer.open || !img.isConnected) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'v-live';
+  const badge = document.createElement('span');
+  badge.textContent = 'LIVE';
+  img.replaceWith(button);
+  button.append(img, badge);
+  function setAction(playing, failed = false) {
+    const label = failed ? t('無法播放 Live Photo') : playing ? t('停止 Live Photo（L）') : t('播放 Live Photo（L）');
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.setAttribute('aria-pressed', String(playing));
+    button.disabled = failed;
+  }
+  setAction(false);
+  button.addEventListener('click', () => {
+    if (token !== renderToken) return;
+    if (button.querySelector('video')) {
+      stopViewerVideo();
+      setAction(false);
+      return;
+    }
+    const video = document.createElement('video');
+    video.playsInline = true;
+    video.disablePictureInPicture = true;
+    const finish = (failed) => {
+      if (token !== renderToken || !video.isConnected) return;
+      stopViewerVideo();
+      setAction(false, failed);
+    };
+    video.addEventListener('playing', () => video.classList.add('playing'), { once: true });
+    video.addEventListener('ended', () => finish(false), { once: true });
+    video.addEventListener('error', () => finish(true), { once: true });
+    button.insertBefore(video, badge);
+    setAction(true);
+    video.src = fileUrl(path);
+    video.play().catch(() => finish(true));
+  });
+}
+
 async function renderViewer() {
   const a = state.assets[state.viewer.index];
   if (!a) return;
   const token = (renderToken += 1);
   $('#vTitle').textContent = a.filename;
-  $('#vTitle').title = a.source_path;
+  $('#vTitle').title = a.filename;
   $('#vCounter').textContent = state.viewer.index + 1 + ' / ' + state.assets.length;
   applyZoom();
 
-  const media = $('#vPhoto');
   const canvas = $('#vCanvas');
-  $$('img,video', canvas).forEach((n) => n.remove());
+  stopViewerVideo();
+  $$('.v-live,img', canvas).forEach((n) => n.remove());
   const ph = $('#vPh');
   ph.hidden = false;
   ph.textContent = '載入中…';
@@ -854,10 +902,12 @@ async function renderViewer() {
       video.src = fileUrl(src);
       video.style.cssText = 'border-radius:10px;background:#000';
       video.addEventListener('loadedmetadata', () => {
+        if (token !== renderToken) return;
         ph.hidden = true;
         layoutMedia();
       }, { once: true });
       video.addEventListener('error', () => {
+        if (token !== renderToken) return;
         video.remove();
         ph.hidden = false;
         ph.textContent = '無法播放此影片';
@@ -887,6 +937,7 @@ async function renderViewer() {
       canvas.appendChild(img);
       ph.hidden = true;
       layoutMedia();
+      if (a.kind === 'live') enableLivePhoto(a.id, img, token);
     } else {
       ph.textContent = '無法預覽（' + (KIND_TEXT[a.kind] || '照片') + '）';
     }
@@ -2101,7 +2152,9 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (state.viewer.open) {
-    if (e.key === ' ' || e.key === 'Escape') {
+    if ((e.key === 'l' || e.key === 'L') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (!e.repeat) $('#vCanvas .v-live')?.click();
+    } else if (e.key === ' ' || e.key === 'Escape') {
       e.preventDefault();
       closeViewer();
     } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
@@ -2410,6 +2463,17 @@ function renderRetryLabel(count) {
   btn.textContent = '↻ ' + t('重試失敗') + (count ? ` (${count})` : '');
 }
 
+async function refreshRetryButton(sources) {
+  const btn = $('#btnRetryFailed');
+  if (!btn) return;
+  try {
+    const { count } = await retryTargets(sources);
+    btn.className = 'btn' + (count ? ' warn' : '');
+    renderRetryLabel(count);
+    btn.disabled = count === 0;
+  } catch { /* 計數失敗時保留原狀，按下重試會再查一次。 */ }
+}
+
 async function retryTargets(sources) {
   const enabled = sources.filter(s => s.enabled && !s.hidden);
   const counts = await Promise.all(enabled.map(s => window.api.assets.failed(s.id)));
@@ -2573,6 +2637,9 @@ const I18N_EN = {
   "待備份": "Pending",
   "完全相同": "Identical",
   "重複候選": "Dup candidate",
+  '播放 Live Photo（L）': 'Play Live Photo (L)',
+  '停止 Live Photo（L）': 'Stop Live Photo (L)',
+  '無法播放 Live Photo': 'Unable to play Live Photo',
 };
 
 function t(zh) {
@@ -2796,6 +2863,7 @@ async function saveSettingsPatch(patch, label) {
   try {
     const next = await window.api.settings.patch(patch);
     state.settings = next;
+    if ('includeVideos' in patch) await refreshRetryButton(state.sources);
     return next;
   } catch (err) {
     log('儲存設定失敗：' + String((err && err.message) || err));

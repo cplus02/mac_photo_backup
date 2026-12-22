@@ -366,7 +366,7 @@ function startBackup({ sourceId, dryRun = false, template, path: dir, failedOnly
       throw new Error('備份目標不可位於來源資料夾內，請在設定頁改成其他位置');
     }
     sourceId = source.id;
-    const failed = !oneshot && failedOnly ? new Set(db.listFailed(sourceId).map(row => row.source_path)) : null;
+    const failed = !oneshot && failedOnly ? new Set(db.listRetryPaths(sourceId, settings.includeVideos !== false)) : null;
     if (failed?.size === 0) return { summary: { total: 0, copied: 0, skipped: 0, failed: 0 } };
     const onEvent = events('backup:event', { sourceId, oneshot });
     let targetResult = null;
@@ -542,7 +542,7 @@ ipcMain.handle('duplicates:delete', (_e, { assetIds } = {}) =>
 
 /* ---------- 失敗重試 ---------- */
 ipcMain.handle('assets:retryFailed', () => runJob('retry', () => db.retryFailed()));
-ipcMain.handle('assets:failed', (_e, sourceId) => db.listFailed(sourceId || null).length);
+ipcMain.handle('assets:failed', (_e, sourceId) => db.listRetryPaths(sourceId, getSettings().includeVideos !== false).length);
 
 /* ---------- 快取清理 ---------- */
 async function dirSize(dir) {
@@ -809,6 +809,49 @@ ipcMain.handle("assets:media", async (_e, id) => {
   const asset = db.getAsset(id);
   const mediaPath = await mediaPathOf(asset);
   return mediaPath ? { path: mediaPath, kind: asset.kind, filename: asset.filename } : null;
+});
+
+async function localLiveVideo(root, file) {
+  if (!root || !file || !path.isAbsolute(root) || !path.isAbsolute(file) || !/\.(mov|mp4)$/i.test(file)) return null;
+  if (!volume.isInside(path.resolve(root), path.resolve(file))) return null;
+  try {
+    if (!(await fsp.lstat(file)).isFile()) return null;
+    return volume.isInside(await fsp.realpath(root), await fsp.realpath(file)) ? file : null;
+  } catch { return null; } // 來源離線、檔案消失或沒有讀取權限
+}
+
+ipcMain.handle('assets:liveVideo', async (_e, id) => {
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const photo = db.getAsset(id);
+  if (photo?.kind !== 'live') return null;
+  const source = db.getSource(photo.source_id);
+  let video;
+  if (source?.kind === 'photos') {
+    if (!/^photos:\/\/[^/#]+$/.test(photo.source_path)) return null;
+    video = db.findBySourcePath(source.id, photo.source_path + '#video');
+    if (video?.kind !== 'video' || video.linked_to !== photo.id) return null;
+  } else if (source?.kind === 'folder') {
+    if (!path.isAbsolute(photo.source_path)) return null;
+    video = db.findFolderLiveVideo(photo);
+    // 掃描時配對的兩個檔案都可能標為 live。
+    if (!video || !['live', 'video'].includes(video.kind) ||
+        (video.linked_to != null && video.linked_to !== photo.id)) return null;
+    const root = source.hidden && source.path === '__oneshot__' ? path.dirname(photo.source_path) : source.path;
+    if (!path.isAbsolute(root) || !volume.isInside(path.resolve(root), path.resolve(photo.source_path))) return null;
+    const local = await localLiveVideo(root, video.source_path);
+    if (local) return local;
+  } else return null;
+
+  // assets 的備份欄位只投影現行目標；不能使用先前版本殘留的 dest_path。
+  if (video.backup_status !== 'done' || video.missing_at != null) return null;
+  const { backupRoot, backupVolumeUUID } = getSettings();
+  if (backupVolumeUUID && video.dest_volume_uuid && video.dest_volume_uuid !== backupVolumeUUID) return null;
+  const dest = await localLiveVideo(backupRoot, video.dest_path);
+  if (dest && backupVolumeUUID) {
+    const info = await volume.volumeInfo(dest);
+    if (!info.ok || info.uuid !== backupVolumeUUID) return null;
+  }
+  return dest;
 });
 
 /** 大圖預覽：Chromium 解不開的格式（HEIC/RAW/TIFF）用 sharp／sips 產 JPEG 快取。 */

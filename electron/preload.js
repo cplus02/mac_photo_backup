@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('api', {
     get: (id) => ipcRenderer.invoke('assets:get', id),
     thumb: (id) => ipcRenderer.invoke('assets:thumb', id),
     media: (id) => ipcRenderer.invoke('assets:media', id),
+    liveVideo: (id) => ipcRenderer.invoke('assets:liveVideo', id),
     preview: (id, size) => ipcRenderer.invoke('assets:preview', { id, size }),
     setFavorite: (id, favorite) => ipcRenderer.invoke('assets:setFavorite', { id, favorite }),
     batch: (ids, action) => ipcRenderer.invoke('assets:batch', { ids, action }),

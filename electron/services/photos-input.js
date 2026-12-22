@@ -65,7 +65,8 @@ async function collectPhotosInput(source, {
     const known = knownVideos.get(item.path + '#video');
     const independentDate = known && independentDates.get(videoKey(known));
     const dateConflict = independentDate && item.date && independentDate !== item.date;
-    if (known && !asset.liveVideo && item.kind === 'photo' && !dateConflict && isLivePair(item.filename, known.filename)) {
+    const restoreCompanion = asset.livePhotoHint ?? !dateConflict;
+    if (known && !asset.liveVideo && item.kind === 'photo' && restoreCompanion && isLivePair(item.filename, known.filename)) {
       item.kind = 'live';
       const video = syntheticVideo(item, known.filename, known.size);
       item.companion = video;

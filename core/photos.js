@@ -169,6 +169,8 @@ function loadRows(db) {
     pickA('ZWIDTH', 'width'),
     pickA('ZHEIGHT', 'height'),
     pickA('ZKIND', 'mediaKind'),
+    pickA('ZKINDSUBTYPE', 'kindSubtype'),
+    pickA('ZPLAYBACKSTYLE', 'playbackStyle'),
     pickA('ZUNIFORMTYPEIDENTIFIER', 'uti'),
   ];
   if (hasAA) {
@@ -193,6 +195,13 @@ function loadRows(db) {
   const sql =
     'SELECT ' + cols.join(', ') + ' FROM ZASSET a ' + joins.join(' ') + (where.length ? ' WHERE ' + where.join(' AND ') : '');
   return db.prepare(sql).all();
+}
+
+// 對照 PHAssetPlaybackStyle。僅用於判斷是否補抓舊索引的 MOV；欄位缺漏或其他型態不推斷。
+function livePhotoHint(row) {
+  if (row.playbackStyle === 3) return true;
+  if (row.playbackStyle === 1 && row.kindSubtype === 0) return false;
+  return null;
 }
 
 function toAsset(row, libraryPath, deferStat) {
@@ -224,6 +233,7 @@ function toAsset(row, libraryPath, deferStat) {
       originalPath: deferStat || hasOriginal ? originalPath : null,
       hasOriginal,
       liveVideo: null,
+      ...(deferStat ? { livePhotoHint: livePhotoHint(row) } : {}),
     },
     createdMs,
     stem: pairKey(filename || (row.filename ? String(row.filename) : null)),
