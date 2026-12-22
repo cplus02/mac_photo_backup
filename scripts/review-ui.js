@@ -156,10 +156,18 @@ async function review(browser, lang, clip) {
   };
   await inspect();
   await page.locator('[data-act=rescan]').first().click();
+  await page.evaluate(() => fake.scanEvent({ type: 'waiting_verify', sourceId: 1 }));
+  const waiting = en ? 'Waiting for background verification…' : '等待背景驗證…';
+  check(await label() === waiting, 'rescan waiting for verify');
+  await page.evaluate(() => fake.verifyEvent({ type: 'progress', checked: 12345, total: 67890 }));
+  check(await label() === waiting + ' · 12,345 / 67,890', 'rescan verification progress');
+  await inspect();
   await page.evaluate(() => {
-    fake.scanEvent({ type: 'start' });
-    fake.scanEvent({ type: 'registering', done: 21000, total: 38396, pairedVideos: 1044 });
+    fake.scanEvent({ type: 'start', sourceId: 1 });
+    fake.verifyEvent({ type: 'progress', checked: 67890, total: 67890 });
   });
+  check(await label() === (en ? 'Scanning…' : '掃描中…'), 'rescan after verify');
+  await page.evaluate(() => fake.scanEvent({ type: 'registering', done: 21000, total: 38396, pairedVideos: 1044 }));
   const paired = en ? ' (Live Photo videos: 1,044)' : '（含 1,044 支 Live Photo 配對影片）';
   check(await label() === (en ? 'Registering files… ' : '登記檔案… ') + '21,000 / 38,396' + paired, 'scan file progress');
   await inspect();

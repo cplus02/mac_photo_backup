@@ -743,10 +743,10 @@ async function registerAssets(source, assets, { signal, onEvent, onError }) {
 }
 
 function scanSource(sourceId) {
+  const onEvent = events('scan:event', { sourceId });
   return runJob('scan', async (signal, settings) => {
     const source = db.getSource(sourceId);
     if (!source) throw new Error('找不到來源');
-    const onEvent = events('scan:event', { sourceId });
     const scan = scanOptions(signal, onEvent);
     onEvent({ type: 'start', label: source.label });
     try {
@@ -764,7 +764,7 @@ function scanSource(sourceId) {
       if (!scan.scanErrors.some(issue => issue.fatal)) onEvent({ type: 'error', message: error.message });
       throw error;
     }
-  });
+  }, () => onEvent({ type: 'waiting_verify' }));
 }
 
 function scheduleScan(row) {

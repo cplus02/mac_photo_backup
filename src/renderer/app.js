@@ -1499,14 +1499,18 @@ function scanError(evt) {
   log(t('掃描失敗') + ': ' + (evt.path || '') + ' ' + (evt.message || evt.error || evt.code), 'warn');
 }
 
+function setWaitingVerify(waiting) {
+  const job = workflow.job;
+  if (!job || job.cancelled || (!waiting && !job.waitingVerify)) return;
+  job.waitingVerify = waiting;
+  progressLabel(t(waiting ? '等待背景驗證…' : '掃描中…'));
+}
+
 function handleBackupEvent(evt) {
   if (!evt || !evt.type) return;
   switch (evt.type) {
     case 'waiting_verify':
-      if (workflow.job && !workflow.job.cancelled) {
-        workflow.job.waitingVerify = true;
-        progressLabel(t('等待背景驗證…'));
-      }
+      setWaitingVerify(true);
       break;
     case 'waiting_scan':
       progressLabel(t('等待掃描…'));
@@ -1515,10 +1519,7 @@ function handleBackupEvent(evt) {
       scanError(evt);
       break;
     case 'scan':
-      if (workflow.job?.waitingVerify) {
-        workflow.job.waitingVerify = false;
-        if (!workflow.job.cancelled) progressLabel(t('掃描中…'));
-      }
+      setWaitingVerify(false);
       log('開始掃描…');
       break;
     case 'collecting':
@@ -2954,7 +2955,11 @@ async function boot() {
   state.rule = await window.api.ruleMeta();
 
   window.api.onScanEvent((evt) => {
-    if (evt.type === 'start') workflow.scanStarted();
+    if (evt.type === 'waiting_verify') return setWaitingVerify(true);
+    if (evt.type === 'start') {
+      setWaitingVerify(false);
+      workflow.scanStarted();
+    }
     if (evt.type === 'done' || evt.type === 'error' || evt.fatal) workflow.scanEnded();
     if (evt.type === 'scan_error' || evt.type === 'error') scanError(evt);
     if (evt.type === 'collecting' || evt.type === 'registering') {

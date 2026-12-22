@@ -7,17 +7,24 @@ function createJobs() {
   }
   async function run(kind, work, onWait) {
     const previous = active;
-    if (previous && !(onWait && (previous.kind === 'scan' || previous.kind === 'autoVerify'))) assertIdle();
-    // 備份立即接手鎖並共用取消訊號；前一項工作收尾時不能解開等待者的鎖。
+    if (previous) {
+      const canWait = previous.kind === 'autoVerify' || (previous.kind === 'scan' && kind === 'backup');
+      if (!onWait || !canWait) assertIdle();
+    }
+    // 等待者立即接手鎖並共用取消訊號，不讓其他工作排在尚未啟動的掃描後面。
     const controller = previous?.controller || new AbortController();
     let finish;
     const done = new Promise(resolve => { finish = resolve; });
-    const job = active = { kind, controller, done };
+    const job = active = { kind: previous ? 'waiting' : kind, controller, done };
     try {
       if (previous) {
         onWait(previous.kind);
         await previous.done;
-        if (controller.signal.aborted) return { summary: { interrupted: true, total: 0 } };
+        if (controller.signal.aborted) {
+          const interrupted = { interrupted: true, total: 0 };
+          return kind === 'scan' ? interrupted : { summary: interrupted };
+        }
+        job.kind = kind;
       }
       return await work(controller.signal);
     } finally {

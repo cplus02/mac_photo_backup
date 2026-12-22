@@ -389,6 +389,49 @@ test('等待掃描的備份保留鎖，取消後不重啟', async () => {
   assert.equal(await invoke('backup:cancel'), false);
 });
 
+for (const cancel of [false, true]) {
+  test(`重掃排隊：背景驗證${cancel ? '期間取消後不啟動並解鎖' : '完成後只啟動一次，等待時不能插隊'}`, async () => {
+    const { api, deps, events, timers } = await harness();
+    const gate = Promise.withResolvers();
+    deps['../core/verify'].verifyBackup = () => gate.promise;
+    let scans = 0;
+    deps.scan = () => { scans++; return []; };
+    const scanEvents = type => events.filter(e => e.channel === 'scan:event' && e.type === type);
+    const background = timers.get(4000)();
+    const scan = api.scan(1);
+    let result;
+    try {
+      assert.deepEqual(scanEvents('waiting_verify').map(e => e.sourceId), [1]);
+      await assert.rejects(api.scan(1), /工作/);
+      await assert.rejects(api.backupStart({ sourceId: 1 }), /工作/);
+      await assert.rejects(api.backupOneShot('/src'), /工作/);
+      await assert.rejects(api.verify({ full: true }), /工作/);
+      assert.equal(scanEvents('start').length, 0);
+      assert.equal(scans, 0);
+      if (cancel) assert.equal(await api.backupCancel(), true);
+    } finally {
+      gate.resolve({ checked: 1, total: 1 });
+      await background;
+      result = await scan;
+    }
+    assert.equal(result.interrupted, cancel);
+    assert.equal(result.total, 0);
+    assert.equal(scanEvents('start').length, cancel ? 0 : 1);
+    assert.equal(scans, cancel ? 0 : 1);
+    assert.equal(await api.backupCancel(), false);
+  });
+}
+
+test('重掃排隊：手動驗證不接受重掃插隊', async () => {
+  const { api, deps } = await harness();
+  const gate = Promise.withResolvers();
+  deps['../core/verify'].verifyBackup = () => gate.promise;
+  const manual = api.verify({ full: true });
+  await assert.rejects(api.scan(1), /工作/);
+  gate.resolve({ checked: 1, total: 1 });
+  await manual;
+});
+
 test('備份在背景驗證完成後自動開始，等待時不能插隊或重複啟動', async () => {
   const { invoke, deps, events, timers, settings } = await harness();
   const gate = Promise.withResolvers();
