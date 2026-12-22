@@ -20,6 +20,13 @@ function liveArchiveMeta({ date, make, model, camera, filename }) {
   return { date, make, model, camera, filename, kind: 'live' };
 }
 
+const stem = name => path.parse(name).name.toLowerCase();
+const videoKey = video => `${video.size}:${video.filename.toLowerCase()}`;
+
+function isLivePair(photo, video) {
+  return /\.(heic|jpe?g)$/i.test(photo) && /\.mov$/i.test(video) && stem(photo) === stem(video);
+}
+
 function syntheticVideo(item, filename, size) {
   return { ...item, path: item.path + '#video', photoPath: item.path, kind: 'video',
     archiveMeta: liveArchiveMeta(item), filename, relPath: filename, ext: '.mov',
@@ -35,12 +42,19 @@ async function collectPhotosInput(source, {
   const sourceId = source.id;
   onEvent({ type: 'library', sourceId, total: list.length });
   const available = [], downloads = [], entries = [];
-  // Photos 沒有獨立影片列時，從索引復原先前匯出過的 MOV；不要逐張查詢。
-  const knownVideos = new Map();
+  // 舊索引可能把同名但異日的獨立影片記成 #video。只在檔名、大小能唯一對上時採信其日期。
+  const knownVideos = new Map(), independentDates = new Map();
   if (db && includeVideos) {
     const rows = db.db.prepare(`SELECT source_path, filename, size FROM assets
       WHERE source_id=? AND kind='video' AND source_path LIKE 'photos://%#video'`).iterate(sourceId);
     for (const row of rows) knownVideos.set(row.source_path, row);
+  }
+  if (knownVideos.size) {
+    for (const asset of list) {
+      if (asset.kind !== 'video' || !asset.size || asset.size < 0) continue;
+      const key = videoKey(asset);
+      independentDates.set(key, independentDates.has(key) ? null : asset.date);
+    }
   }
   let skipped = 0;
   for (const asset of list) {
@@ -49,7 +63,9 @@ async function collectPhotosInput(source, {
     if (!includeVideos) item.skipCompanion = true;
     entries.push({ item, file: asset.originalPath });
     const known = knownVideos.get(item.path + '#video');
-    if (known && !asset.liveVideo && item.kind === 'photo') {
+    const independentDate = known && independentDates.get(videoKey(known));
+    const dateConflict = independentDate && item.date && independentDate !== item.date;
+    if (known && !asset.liveVideo && item.kind === 'photo' && !dateConflict && isLivePair(item.filename, known.filename)) {
       item.kind = 'live';
       const video = syntheticVideo(item, known.filename, known.size);
       item.companion = video;
@@ -94,7 +110,6 @@ async function checkSpace(dir, bytes) {
 }
 
 const remove = dir => fs.rm(dir, { recursive: true, force: true });
-const stem = name => path.parse(name).name.toLowerCase();
 
 // 同批匯出的兩個檔案可各自釋放，最後一筆再清除 sidecar 等剩餘檔。
 async function stagedAssets(dir, pairs) {
@@ -147,9 +162,9 @@ async function withPhotosDownloads({ pictures, sourceId, includeVideos = true, d
       if (!primary) return fail('exported-file-mismatch');
       const pairs = [[item, primary]];
       const videoPath = item.path + '#video';
-      const mov = res.files.find(f => /\.mov$/i.test(f.name) && stem(f.name) === stem(primary.name) &&
+      const mov = res.files.find(f => isLivePair(primary.name, f.name) &&
         (!item.companion || stem(f.name) === stem(item.companion.filename)));
-      if (includeVideos && !item.skipCompanion && mov && /\.(heic|jpe?g)$/i.test(primary.name) &&
+      if (includeVideos && !item.skipCompanion && mov &&
           // 無獨立影片列時，照片是唯一補回 MOV 的機會，不能採用換碟前的快照。
           (!item.companion || item.companion.synthetic || !donePaths.has(videoPath)) && !delivered.has(videoPath) &&
           (item.kind !== 'live' || item.companion)) {

@@ -49,6 +49,60 @@ test('同檔名但日期遠、時間未知或非 MOV 都各自保留', async t =
   }
 });
 
+test('舊 #video 不把異日的獨立影片配回照片，雲端影片仍以自己的 UUID 下載', async t => {
+  const { source, opts, update, calls } = await fixture(t);
+  const db = require('../core/indexdb').openIndex(path.join(opts.pictures, 'index.db'));
+  t.after(() => db.close());
+  db.upsertSource({ ...source, kind: 'photos' });
+  const photoPath = 'photos://QQQQ-0002';
+  const oldVideo = { source_id: source.id, source_path: photoPath + '#video',
+    filename: 'img_1001.mov', kind: 'video', size: 3000 };
+  db.registerAsset(oldVideo);
+  update("UPDATE ZASSET SET ZDATECREATED=ZDATECREATED+172800, ZDIRECTORY='missing' WHERE Z_PK=3");
+  const { available, downloads } = await collectPhotosInput(source, { db });
+  assert.equal(available.find(item => item.path === photoPath).kind, 'photo');
+  const videos = downloads.filter(item => item.kind === 'video');
+  assert.deepEqual(videos.map(item => item.path), ['photos://RRRR-0003']);
+  opts.files = ['IMG_1001.MOV'];
+  await withPhotosDownloads(opts, async download => {
+    const video = await download(videos[0]);
+    assert.equal(video.photoPath, null);
+    assert.deepEqual(calls, ['RRRR-0003']);
+  });
+  assert.equal(db.findBySourcePath(source.id, oldVideo.source_path).size, 3000);
+
+  // 同名但不同大小，不能只憑檔名擋掉真正要補的 MOV。
+  db.registerAsset({ ...oldVideo, size: 4000 });
+  const retry = await collectPhotosInput(source, { db });
+  assert.ok(retry.downloads.some(item => item.synthetic && item.path === oldVideo.source_path));
+
+  // 圖庫重新確認配對時，以影片自己的 UUID 為準，不再合成。
+  update('UPDATE ZASSET SET ZDATECREATED=ZDATECREATED-172800 WHERE Z_PK=3');
+  const paired = await collectPhotosInput(source, { db });
+  const companion = paired.downloads.find(item => item.path === oldVideo.source_path);
+  assert.equal(companion.uuid, 'RRRR-0003');
+  assert.equal(companion.size, 3000);
+});
+
+test('舊索引的非 MOV、不同檔名或 PNG 不得單靠 #video 還原 Live Photo', async t => {
+  const { source, opts, update } = await fixture(t);
+  const db = require('../core/indexdb').openIndex(path.join(opts.pictures, 'index.db'));
+  t.after(() => db.close());
+  db.upsertSource({ ...source, kind: 'photos' });
+  update('DELETE FROM ZASSET WHERE Z_PK=3');
+  for (const [photo, filename] of [
+    ['IMG_1001.HEIC', 'IMG_1001.MP4'],
+    ['IMG_1001.JPG', 'OTHER.MOV'],
+    ['IMG_1001.PNG', 'IMG_1001.MOV'],
+  ]) {
+    update(`UPDATE ZADDITIONALASSETATTRIBUTES SET ZORIGINALFILENAME='${photo}' WHERE ZASSET=2`);
+    db.registerAsset({ source_id: source.id, source_path: 'photos://QQQQ-0002#video', kind: 'video', filename });
+    const { available, downloads } = await collectPhotosInput(source, { db });
+    assert.equal(available.find(item => item.uuid === 'QQQQ-0002').kind, 'photo');
+    assert.ok(!downloads.some(item => item.synthetic));
+  }
+});
+
 test('收集 4 筆只需 4 次非同步原圖 stat，保留影片自己的 metadata', async t => {
   const { source, update } = await fixture(t);
   update('UPDATE ZASSET SET ZWIDTH=1920, ZHEIGHT=1080 WHERE Z_PK=3');
