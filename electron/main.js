@@ -708,7 +708,8 @@ ipcMain.handle('db:rebuild', (_e, { root, hash = true } = {}) => runJob('rebuild
 
 /* ---------- 掃描登記（讓新來源馬上出現在瀏覽頁） ---------- */
 async function registerAssets(source, assets, { signal, onEvent, onError }) {
-  let done = 0, processed = 0;
+  const pairedVideos = assets.reduce((n, asset) => asset.photoPath ? n + 1 : n, 0);
+  let done = 0, processed = 0, registeredPairs = 0;
   for (const asset of assets) {
     if (signal.aborted) break;
     try {
@@ -727,15 +728,18 @@ async function registerAssets(source, assets, { signal, onEvent, onError }) {
         kind: asset.kind,
       });
       done += 1;
+      if (asset.photoPath) registeredPairs++;
     } catch (error) {
       onError({ operation: 'register', path: asset.path, code: error.code, message: error.message, fatal: false });
     }
     processed++;
-    if (processed % 200 === 0) onEvent({ type: 'registering', done: processed, total: assets.length });
+    if (processed % 200 === 0 || processed === assets.length) {
+      onEvent({ type: 'registering', done: processed, total: assets.length, pairedVideos });
+    }
     if (processed % 500 === 0) await new Promise(resolve => setImmediate(resolve));
   }
   if (!signal.aborted) await linkLivePhotos(source, assets);
-  return { total: done };
+  return { total: done, pairedVideos: registeredPairs };
 }
 
 function scanSource(sourceId) {
@@ -747,12 +751,12 @@ function scanSource(sourceId) {
     onEvent({ type: 'start', label: source.label });
     try {
       const input = await collectInput(source, scan, settings);
-      const { total } = await registerAssets(source, [...input.available, ...input.downloads], scan);
+      const { total, pairedVideos } = await registerAssets(source, [...input.available, ...input.downloads], scan);
       if (!signal.aborted) {
         if (input.nativeVideos?.length) db.syncNativeLivePhotos(sourceId, input.nativeVideos);
         db.touchSourceScan(sourceId);
       }
-      const result = { total, available: input.available.length, missing: input.downloads.length,
+      const result = { total, pairedVideos, available: input.available.length, missing: input.downloads.length,
         scanErrors: scan.scanErrors.length, interrupted: signal.aborted };
       onEvent({ type: 'done', ...result, registered: total });
       return result;

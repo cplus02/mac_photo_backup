@@ -25,7 +25,9 @@ function preload(lang) {
       list: () => ({ rows: [{ id: 1, filename, source_path: root + '/' + filename }], total: 1 }),
       retryFailed() { fake.calls.push('reset'); } },
     cache: { info: () => ({}) }, db: { info: () => ({}), onEvent(fn) { fake.dbEvent = fn; } }, danger: { info: () => ({}), onEvent: noop },
-    duplicates: { list: () => [], onEvent: noop }, onScanEvent: noop, onMenuAction: noop,
+    duplicates: { list: () => [], onEvent: noop }, onMenuAction: noop,
+    onScanEvent(fn) { fake.scanEvent = fn; },
+    scan() { return new Promise(resolve => { fake.finishScan = resolve; }); },
     onBackupEvent(fn) { fake.backupEvent = fn; }, onVerifyEvent(fn) { fake.verifyEvent = fn; },
     verify({ full }) { fake.calls.push(full); if (fake.error) throw Error('mock verify'); return fake.result; },
     pickDir: () => root, backupOneShot(dir) { if (fake.error) throw Error('mock one shot'); fake.calls.push(dir); return { summary }; },
@@ -153,6 +155,26 @@ async function review(browser, lang, clip) {
     errors.push(...layout);
   };
   await inspect();
+  await page.locator('[data-act=rescan]').first().click();
+  await page.evaluate(() => {
+    fake.scanEvent({ type: 'start' });
+    fake.scanEvent({ type: 'registering', done: 21000, total: 38396, pairedVideos: 1044 });
+  });
+  const paired = en ? ' (Live Photo videos: 1,044)' : '（含 1,044 支 Live Photo 配對影片）';
+  check(await label() === (en ? 'Registering files… ' : '登記檔案… ') + '21,000 / 38,396' + paired, 'scan file progress');
+  await inspect();
+  await page.evaluate(() => {
+    const result = { total: 38396, pairedVideos: 1044 };
+    fake.scanEvent({ type: 'done', ...result });
+    fake.finishScan(result);
+  });
+  const scanSummary = (en ? 'Complete · Items: 37,352 · Files: 38,396' : '完成 · 37,352 個項目 · 38,396 個檔案') + paired;
+  check(await label() === scanSummary && (await page.locator('#logHint').textContent()).includes(scanSummary), 'scan summary');
+  check(await page.locator('#progLabel').evaluate(el => el.title === el.textContent && getComputedStyle(el).whiteSpace === 'nowrap' &&
+    getComputedStyle(el).textOverflow === 'ellipsis'), 'scan summary tooltip');
+  await inspect();
+  await page.evaluate(() => fake.scanEvent({ type: 'done', total: 38396, pairedVideos: 1044 }));
+  check(await label() === scanSummary, 'background scan summary');
   for (const mode of ['quick', 'full']) {
     await page.evaluate(mode => { fake.result = mode === 'full' ? { checked: 6, total: 6, missing: 3, missingFiles: 1, sizeMismatch: 1, hashMismatch: 1, noBaseline: 1, permissionDenied: 1, unknown: 1 } : { checked: 1, total: 2, offline: true }; }, mode);
     await page.click('#btnVerify');

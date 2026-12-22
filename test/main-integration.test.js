@@ -353,6 +353,27 @@ test('記憶體 SQLite：離線換目標不沿用舊狀態，重啟後切回 A �
   assert.equal(await next.api.assets.failed(source.id), 1);
 });
 
+test('Photos 重掃：登記進度包含所有配對影片，完成只計成功登記者', async () => {
+  const { api, deps, source, db, events } = await harness();
+  source.kind = 'photos';
+  deps.collect = () => ({
+    available: [{ path: 'a' }, { path: 'a#video', photoPath: 'a' }, { path: 'b' }, { path: 'solo.MOV' }],
+    downloads: [{ path: 'b#paired', photoPath: 'b' }],
+  });
+  db.registerAsset = row => { if (row.source_path === 'b#paired') throw Error('write'); };
+  db.findBySourcePath = () => null;
+  const result = await api.scan(source.id);
+  const progress = events.filter(e => e.type === 'registering');
+  assert.deepEqual(progress.map(e => [e.done, e.total, e.pairedVideos]), [[5, 5, 2]]);
+  const done = events.find(e => e.channel === 'scan:event' && e.type === 'done');
+  assert.equal(done.registered, 4);
+  for (const item of [result, done]) {
+    assert.equal(item.total, 4);
+    assert.equal(item.pairedVideos, 1);
+    assert.equal(item.scanErrors, 1);
+  }
+});
+
 test('等待掃描的備份保留鎖，取消後不重啟', async () => {
   const { invoke, deps, events } = await harness();
   const gate = Promise.withResolvers();

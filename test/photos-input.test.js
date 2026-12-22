@@ -123,7 +123,10 @@ test('原生 Live：同 UUID 補 MOV，舊誤配、獨立影片與已完成的�
   db.upsertSource({ ...source, kind: 'photos' });
   const root = path.join(opts.pictures, 'disk');
   db.activateTarget(root);
-  const collect = extra => collectPhotosInput(source, { db, ...extra });
+  const progress = [];
+  const collect = extra => collectPhotosInput(source, { db, ...extra, onEvent(e) {
+    if (e.type === 'collecting') progress.push([e.total, e.pairedVideos]);
+  } });
   const input = await collect();
   const parent = input.available.find(a => a.uuid === 'QQQQ-0002');
   const video = input.downloads.find(a => a.photoPath === parent.path);
@@ -136,6 +139,7 @@ test('原生 Live：同 UUID 補 MOV，舊誤配、獨立影片與已完成的�
     assert.ok(!filtered.downloads.some(a => a.photoPath));
     assert.equal(filtered.available.find(a => a.path === parent.path).kind, 'live');
   }
+  assert.deepEqual(progress, [[5, 1], [3, 0], [5, 1]]);
   const save = (item, key) => db.upsertAsset({ source_id: source.id, source_path: key,
     kind: item.kind, filename: item.filename, size: item.size, dest_path: path.join(root, item.filename), backup_status: 'done' });
   const photo = save(parent, parent.path);
@@ -204,7 +208,9 @@ test('收集 4 筆只需 4 次非同步原圖 stat，保留影片自己的 metad
   update('UPDATE ZASSET SET ZWIDTH=1920, ZHEIGHT=1080 WHERE Z_PK=3');
   const sync = t.mock.method(fs, 'statSync');
   const asyncStat = t.mock.method(fsp, 'stat');
-  const { available, downloads } = await collectPhotosInput(source);
+  const events = [];
+  const { available, downloads } = await collectPhotosInput(source, { onEvent: e => events.push(e) });
+  assert.equal(events.find(e => e.type === 'collecting').pairedVideos, 1);
   const count = spy => spy.mock.calls.filter(call => String(call.arguments[0]).includes('/originals/')).length;
   assert.equal(count(sync), 0);
   assert.equal(count(asyncStat), 4);

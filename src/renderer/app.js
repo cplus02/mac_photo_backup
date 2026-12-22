@@ -1391,16 +1391,36 @@ function setProgress(done, total, text) {
   if (text) $('#progLabel').textContent = text;
 }
 
+function pairedVideoNote(count) {
+  return count ? t('（含 {n} 支 Live Photo 配對影片）').replace('{n}', fmtNum(count)) : '';
+}
+
+function scanFileProgress(evt) {
+  if (workflow.job?.cancelled) return;
+  const stage = evt.type === 'registering' ? t('登記檔案…') : t('整理圖庫檔案…');
+  progressLabel(stage + ' ' + fmtNum(evt.done) + ' / ' + fmtNum(evt.total) + pairedVideoNote(evt.pairedVideos));
+}
+
+function reportScan(result, cancelled = false, errors = result.scanErrors) {
+  const incomplete = cancelled || result.interrupted || result.aborted;
+  const parts = [incomplete ? t('未完成') : errors ? t('部分完成') : t('完成')];
+  // 中斷或失敗時，主圖和影片不一定都登記成功，不能直接相減。
+  if (result.pairedVideos && !incomplete && !errors) {
+    parts.push(t('{n} 個項目').replace('{n}', fmtNum(result.total - result.pairedVideos)));
+  }
+  parts.push(t('{n} 個檔案').replace('{n}', fmtNum(result.total)) + pairedVideoNote(result.pairedVideos));
+  const summary = parts.join(' · ');
+  progressLabel(summary);
+  log(t('掃描') + ' · ' + summary + (errors ? ' · ' + t('掃描失敗') + ' ' + fmtNum(errors) : ''));
+}
+
 async function startScan(sourceId) {
   if (state.busy) return;
   setBusy('scan', t('掃描中…'));
   switchTab('sources');
   try {
     const res = await window.api.scan(sourceId);
-    const errors = res.scanErrors || workflow.job.scanErrors;
-    const status = workflow.job.cancelled || res.interrupted || res.aborted ? t('未完成') : errors ? t('部分完成') : t('完成');
-    progressLabel(status);
-    log(t('掃描') + ' · ' + status + ': ' + fmtNum(res.total) + (errors ? ' · ' + t('掃描失敗') + ' ' + fmtNum(errors) : ''));
+    reportScan(res, workflow.job.cancelled, res.scanErrors || workflow.job.scanErrors);
   } catch (err) {
     progressLabel(t('掃描失敗'));
     log(t('掃描失敗') + ': ' + String(err.message || err), 'warn');
@@ -1502,8 +1522,7 @@ function handleBackupEvent(evt) {
       log('開始掃描…');
       break;
     case 'collecting':
-      $('#progLabel').textContent =
-        '整理圖庫清單…（' + fmtNum(evt.done) + ' / ' + fmtNum(evt.total) + '）';
+      scanFileProgress(evt);
       break;
     case 'waiting_target':
       $('#progLabel').textContent = '等待備份目標上線…';
@@ -2575,6 +2594,9 @@ const I18N_EN = {
   '未完成': 'Incomplete', '部分完成': 'Partially complete', '完成': 'Complete',
   '掃描': 'Scan', '掃描中…': 'Scanning…', '等待掃描…': 'Waiting for scan…', '正在停止…': 'Stopping…',
   '等待背景驗證…': 'Waiting for background verification…',
+  '登記檔案…': 'Registering files…', '整理圖庫檔案…': 'Collecting library files…', '開始掃描來源：': 'Scanning source: ',
+  '{n} 個項目': 'Items: {n}', '{n} 個檔案': 'Files: {n}',
+  '（含 {n} 支 Live Photo 配對影片）': ' (Live Photo videos: {n})',
   '掃描失敗': 'Scan failed', '備份失敗': 'Backup failed', '下載失敗': 'Download failed', '複製失敗': 'Copy failed',
   '取消失敗': 'Cancellation failed', '新增': 'Added', '略過': 'Skipped', '已下載': 'Downloaded',
   '選擇已過期，請重新選取': 'Selection expired. Select again.',
@@ -2935,23 +2957,17 @@ async function boot() {
     if (evt.type === 'start') workflow.scanStarted();
     if (evt.type === 'done' || evt.type === 'error' || evt.fatal) workflow.scanEnded();
     if (evt.type === 'scan_error' || evt.type === 'error') scanError(evt);
-    if (evt.type === 'collecting') {
-      $('#progLabel').textContent = '整理圖庫清單…（' + fmtNum(evt.done) + ' / ' + fmtNum(evt.total) + '）';
+    if (evt.type === 'collecting' || evt.type === 'registering') {
+      scanFileProgress(evt);
     } else if (evt.type === 'progress' && evt.described) {
       setProgress(evt.described, evt.total, '掃描中' + (evt.downloaded ? '（已下載 ' + evt.downloaded + '）' : ''));
     }
     else if (evt.type === 'progress' && evt.scanned) setProgress(0, 0, '已掃描 ' + fmtNum(evt.scanned) + ' 個檔案');
-    else if (evt.type === 'start') log('開始掃描來源：' + (evt.label || ''));
-    else if (evt.type === 'registering') {
-      $('#progLabel').textContent = '登記照片… ' + fmtNum(evt.done) + ' / ' + fmtNum(evt.total);
-    } else if (evt.type === 'pruned') {
+    else if (evt.type === 'start') log(t('開始掃描來源：') + (evt.label || ''));
+    else if (evt.type === 'pruned') {
       log('已清理 ' + fmtNum(evt.removed) + ' 個失效的臨時來源（' + (evt.paths || []).join('、') + '）');
     } else if (evt.type === 'done') {
-      if (!state.busy) {
-        const status = evt.interrupted ? t('未完成') : evt.scanErrors ? t('部分完成') : t('完成');
-        log(t('掃描') + ' · ' + status + ': ' + fmtNum(evt.total));
-        progressLabel(status);
-      }
+      if (!state.busy) reportScan(evt);
       refreshAll().catch(() => {});
     }
   });

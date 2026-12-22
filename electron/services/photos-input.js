@@ -92,6 +92,7 @@ async function collectPhotosInput(source, {
       staleLivePhotos.push(item.path);
     }
   }
+  const pairedVideos = entries.reduce((n, { item }) => item.photoPath ? n + 1 : n, 0);
   for (let i = 0; i < entries.length && !signal?.aborted; i += 64) {
     const batch = entries.slice(i, i + 64);
     const stats = await Promise.all(batch.map(({ file }) => file && fs.stat(file).catch(() => null)));
@@ -102,7 +103,7 @@ async function collectPhotosInput(source, {
       } else if (downloadMissing) downloads.push(item);
       else skipped++;
     });
-    onEvent({ type: 'collecting', sourceId, done: i + batch.length, total: entries.length,
+    onEvent({ type: 'collecting', sourceId, done: i + batch.length, total: entries.length, pairedVideos,
       available: available.length, missing: downloads.length });
   }
   const missing = new Set(downloads.map(item => item.path));

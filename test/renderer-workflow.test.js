@@ -22,6 +22,25 @@ function renderer(api) {
   return { get, workflow: vm.runInContext('workflow', context), state: vm.runInContext('state', context), app: context };
 }
 
+test('掃描計數區分檔案與項目，沒有配對或中斷時不誤報完整項目數', async () => {
+  let result = { total: 38396, pairedVideos: 1044 };
+  const { app, get } = renderer({ scan: () => result });
+  const label = () => get('#progLabel').title;
+  await app.startScan(1);
+  assert.equal(label(), '完成 · 37,352 個項目 · 38,396 個檔案（含 1,044 支 Live Photo 配對影片）');
+  result = { total: 12, pairedVideos: 0 };
+  await app.startScan(1);
+  assert.equal(label(), '完成 · 12 個檔案');
+  result = { total: 4, pairedVideos: 1, interrupted: true };
+  await app.startScan(1);
+  assert.match(label(), /^未完成 · 4 個檔案/);
+  assert.doesNotMatch(label(), /個項目/);
+  result = { total: 4, pairedVideos: 1, scanErrors: 2 };
+  await app.startScan(1);
+  assert.match(label(), /^部分完成 · 4 個檔案/);
+  assert.match(get('#logHint').title, /掃描失敗 2/);
+});
+
 test('source done does not end the batch', async () => {
   const calls = [];
   const { app } = renderer({ backupStart({sourceId}) {
