@@ -41,11 +41,11 @@ async function collectPhotosInput(source, {
   const list = photos.listLibraryCandidates(lib.path);
   const sourceId = source.id;
   onEvent({ type: 'library', sourceId, total: list.length });
-  const available = [], downloads = [], entries = [];
+  const available = [], downloads = [], entries = [], staleLivePhotos = [];
   // 舊索引可能把同名但異日的獨立影片記成 #video。只在檔名、大小能唯一對上時採信其日期。
   const knownVideos = new Map(), independentDates = new Map();
   if (db && includeVideos) {
-    const rows = db.db.prepare(`SELECT source_path, filename, size FROM assets
+    const rows = db.db.prepare(`SELECT source_path, filename, size, backup_status FROM assets
       WHERE source_id=? AND kind='video' AND source_path LIKE 'photos://%#video'`).iterate(sourceId);
     for (const row of rows) knownVideos.set(row.source_path, row);
   }
@@ -76,6 +76,9 @@ async function collectPhotosInput(source, {
       video.archiveMeta = liveArchiveMeta(item);
       item.companion = video;
       entries.push({ item: video, file: asset.liveVideo.originalPath });
+    } else if (known?.backup_status === 'failed' && item.kind === 'photo' && !restoreCompanion) {
+      // 重試會濾掉已完成的主圖，需另保留此次確認為靜態照片的判定。
+      staleLivePhotos.push(item.path);
     }
   }
   for (let i = 0; i < entries.length && !signal?.aborted; i += 64) {
@@ -96,7 +99,7 @@ async function collectPhotosInput(source, {
     if (item.companion && !missing.has(item.companion.path)) delete item.companion;
   }
   onEvent({ type: 'library', sourceId, total: list.length, available: available.length, missing: downloads.length, skipped });
-  return { available, downloads };
+  return { available, downloads, staleLivePhotos };
 }
 
 async function assetFromDownload(item, filePath, stat) {

@@ -158,6 +158,41 @@ test('重試筆數排除重掃後不再配對的舊 MOV，保留真 Live Photo�
   assert.equal(db.listFailed(source.id).length, 4);
 });
 
+test('零筆重試會同步已確認的靜態照片，清除過期計數但保留失敗歷史與副本', async t => {
+  const { makeTempDir, cleanup } = require('./helpers/tmpdir');
+  const root = await makeTempDir('pb-retry-still-');
+  t.after(() => cleanup(root));
+  const { lib } = await require('./helpers/photosLibrary').makeFakeLibrary(root);
+  const library = new (require('node:sqlite').DatabaseSync)(require('node:path').join(lib, 'database/Photos.sqlite'));
+  try {
+    library.exec('ALTER TABLE ZASSET ADD COLUMN ZPLAYBACKSTYLE INTEGER; UPDATE ZASSET SET ZPLAYBACKSTYLE=1 WHERE Z_PK=1');
+  } finally { library.close(); }
+  const { api, db, deps, add } = await liveHarness(t);
+  const source = db.upsertSource({ kind: 'photos', path: lib });
+  const photo = add(source, 'photos://PPPP-0001', 'live', '/A/IMG_1000.JPG');
+  const video = db.upsertAsset({ source_id: source.id, source_path: photo.source_path + '#video',
+    kind: 'video', filename: 'IMG_1000.MOV', size: 1024, backup_status: 'failed' });
+  db.setLinkedTo(video.id, photo.id);
+  const copies = () => db.db.prepare('SELECT * FROM asset_copies ORDER BY asset_id').all();
+  const before = copies();
+  deps.collect = require('../electron/services/photos-input').collectPhotosInput;
+  let interrupted = false;
+  deps.backup = ({ assets, downloads }) => ({ total: assets.length + downloads.length, interrupted, failed: 0 });
+  const retry = dryRun => api.backupStart({ sourceId: source.id, failedOnly: true, dryRun });
+  assert.equal(await api.assets.failed(source.id), 1);
+  assert.equal((await retry(true)).summary.total, 0);
+  assert.equal(await api.assets.failed(source.id), 1);
+  interrupted = true;
+  await retry(false);
+  assert.equal(await api.assets.failed(source.id), 1);
+  interrupted = false;
+  assert.equal((await retry(false)).summary.total, 0);
+  assert.equal(await api.assets.failed(source.id), 0);
+  assert.equal(db.getAsset(photo.id).kind, 'photo');
+  assert.equal(db.getAsset(video.id).backup_status, 'failed');
+  assert.deepEqual(copies(), before);
+});
+
 test('preload 重試只送出失敗的本機與雲端項目，不帶出待備份的伴隨影片', async () => {
   const { api, deps, db, source } = await harness();
   source.kind = 'photos';
@@ -257,13 +292,61 @@ test('等待掃描的備份保留鎖，取消後不重啟', async () => {
   assert.equal(await invoke('backup:cancel'), false);
 });
 
+test('備份在背景驗證完成後自動開始，等待時不能插隊或重複啟動', async () => {
+  const { invoke, deps, events, timers, settings } = await harness();
+  const gate = Promise.withResolvers();
+  const calls = [];
+  deps['../core/verify'].verifyBackup = async ({ mode }) => {
+    calls.push(mode);
+    await gate.promise;
+    return { checked: 50, total: 50 };
+  };
+  deps.scan = () => { calls.push('scan'); return []; };
+  deps.backup = () => { calls.push('backup'); return { total: 0 }; };
+  const background = timers.get(4000)();
+  const backup = invoke('backup:start', { sourceId: 1 });
+  await assert.rejects(invoke('backup:start', { sourceId: 1 }), /工作/);
+  await assert.rejects(invoke('backup:oneshot', { path: '/src' }), /工作/);
+  assert.deepEqual(calls, ['quick']);
+  gate.resolve();
+  await background;
+  assert.equal((await backup).summary.total, 0);
+  assert.ok(settings.lastVerifyAt);
+  assert.deepEqual(calls, ['quick', 'scan', 'backup']);
+  assert.equal(events.filter(e => e.type === 'waiting_verify').length, 1);
+  assert.equal(await invoke('backup:cancel'), false);
+});
+
+test('背景驗證期間取消排隊的單次備份不會重啟；手動驗證不接受備份插隊', async () => {
+  const { invoke, deps, timers, events, settings } = await harness();
+  const gate = Promise.withResolvers();
+  deps['../core/volume'].checkTarget = () => gate.promise;
+  const background = timers.get(4000)();
+  const backup = invoke('backup:oneshot', { path: '/src' });
+  assert.ok(events.some(e => e.type === 'waiting_verify' && e.oneshot));
+  assert.equal(await invoke('backup:cancel'), true);
+  gate.resolve({ ok: true });
+  await background;
+  assert.equal((await backup).summary.interrupted, true);
+  assert.equal(settings.lastVerifyAt, undefined);
+  assert.ok(!events.some(e => e.type === 'scan'));
+
+  const verify = Promise.withResolvers();
+  deps['../core/verify'].verifyBackup = () => verify.promise;
+  const manual = invoke('backup:verify', { full: true });
+  await assert.rejects(invoke('backup:start', { sourceId: 1 }), /工作/);
+  await assert.rejects(invoke('backup:oneshot', { path: '/src' }), /工作/);
+  verify.resolve({ checked: 1, total: 1 });
+  await manual;
+});
+
 test('背景及手動驗證從檢查卷宗前就互斥；中止或離線不更新時間', async () => {
   const { invoke, deps, timers, targets, api, settings } = await harness();
   assert.deepEqual(targets[0], ['/A', 'a']);
   const gate = Promise.withResolvers();
   deps['../core/volume'].checkTarget = () => gate.promise;
   const background = timers.get(4000)();
-  for (const name of ['backup:verify', 'db:rebuild', 'backup:oneshot', 'danger:clearBackup', 'db:import', 'assets:retryFailed']) {
+  for (const name of ['backup:verify', 'db:rebuild', 'danger:clearBackup', 'db:import', 'assets:retryFailed']) {
     await assert.rejects(invoke(name, {}), /工作/);
   }
   await assert.rejects(invoke('settings:patch', { backupRoot: '/B' }), /工作/);

@@ -25,10 +25,15 @@ function preload(lang) {
       list: () => ({ rows: [{ id: 1, filename, source_path: root + '/' + filename }], total: 1 }),
       retryFailed() { fake.calls.push('reset'); } },
     cache: { info: () => ({}) }, db: { info: () => ({}), onEvent(fn) { fake.dbEvent = fn; } }, danger: { info: () => ({}), onEvent: noop },
-    duplicates: { list: () => [], onEvent: noop }, onScanEvent: noop, onBackupEvent: noop, onMenuAction: noop, onVerifyEvent: noop,
+    duplicates: { list: () => [], onEvent: noop }, onScanEvent: noop, onMenuAction: noop,
+    onBackupEvent(fn) { fake.backupEvent = fn; }, onVerifyEvent(fn) { fake.verifyEvent = fn; },
     verify({ full }) { fake.calls.push(full); if (fake.error) throw Error('mock verify'); return fake.result; },
     pickDir: () => root, backupOneShot(dir) { if (fake.error) throw Error('mock one shot'); fake.calls.push(dir); return { summary }; },
-    backupStart({ sourceId, failedOnly }) { fake.calls.push(failedOnly ? ['retry', sourceId] : sourceId); return fake.wait ? new Promise(resolve => { fake.finish = resolve; }) : { summary }; },
+    backupStart({ sourceId, failedOnly }) {
+      fake.calls.push(failedOnly ? ['retry', sourceId] : sourceId);
+      if (failedOnly) fake.failed = 0;
+      return fake.wait ? new Promise(resolve => { fake.finish = resolve; }) : { summary };
+    },
     backupCancel() { fake.calls.push('cancel'); fake.finish({ summary: { ...summary, interrupted: true } }); },
   };
   window.confirm = () => true;
@@ -162,11 +167,21 @@ async function review(browser, lang, clip) {
   check(await page.evaluate(() => fake.calls.shift() === fake.root), 'one shot');
   await page.evaluate(() => { fake.wait = true; });
   await page.click('#btnStartBackup');
+  await page.evaluate(() => {
+    fake.backupEvent({ type: 'waiting_verify' });
+    fake.verifyEvent({ type: 'progress', checked: 12345, total: 67890 });
+  });
+  check(await label() === (en ? 'Waiting for background verification…' : '等待背景驗證…') + ' · 12,345 / 67,890', 'waiting for verify');
+  check(await page.locator('#progLabel').evaluate(el => el.title === el.textContent && getComputedStyle(el).whiteSpace === 'nowrap'), 'verify wait tooltip');
+  await page.evaluate(() => fake.backupEvent({ type: 'scan' }));
+  check(await label() === (en ? 'Scanning…' : '掃描中…'), 'scan after verify');
   await page.click('#btnStartBackup');
   check(await label() === (en ? 'Incomplete' : '未完成'), 'cancel');
   await page.evaluate(() => { fake.wait = false; });
   await page.click('#btnRetryFailed');
   assert.deepEqual(await page.evaluate(() => fake.calls), [1, 'cancel', ['retry', 1]]);
+  await page.waitForSelector('#btnRetryFailed:disabled[data-count="0"]');
+  check(await page.locator('#btnRetryFailed').evaluate(btn => !btn.classList.contains('warn') && !/\d/.test(btn.textContent)), 'stale retry count');
   await inspect();
   await page.evaluate(() => {
     window.api.db.rebuild = () => new Promise(resolve => { fake.finish = () => resolve({ aborted: true }); });

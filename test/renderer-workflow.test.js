@@ -203,7 +203,7 @@ test('切換納入影片後立即更新重試筆數與按鈕狀態', async () =>
 test('retry skips clean, disabled and one-shot sources without resetting any failures', async () => {
   const calls = [];
   const failures = new Map([[1, 1], [2, 0], [3, 4], [4, 5]]);
-  const { app, state } = renderer({
+  const { app, state, get } = renderer({
     assets: { failed(id) { calls.push(id); return failures.get(id); }, retryFailed() { failures.clear(); } },
     backupStart({ sourceId, failedOnly }) {
       calls.push([sourceId, failedOnly]);
@@ -212,8 +212,13 @@ test('retry skips clean, disabled and one-shot sources without resetting any fai
     },
   });
   state.sources.push({ id: 3, enabled: false }, { id: 4, enabled: true, hidden: true });
+  const button = get('#btnRetryFailed');
+  button.dataset = {};
+  app.renderRetryLabel(1);
   await app.retryFailed();
   await app.retryFailed();
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, '↻ 重試失敗');
   assert.deepEqual(calls, [1, 2, [1, true], 1, 2]);
   assert.deepEqual([...failures.values()], [0, 0, 4, 5]);
 });

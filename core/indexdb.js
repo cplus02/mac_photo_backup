@@ -668,6 +668,18 @@ class Index {
     this.db.prepare('UPDATE assets SET linked_to = ? WHERE id = ?').run(parentId, id);
   }
 
+  /** 只校正照片類型，舊 MOV 的關聯、歷史失敗與各目標副本都保留。 */
+  correctStaleLivePhotos(sourceId, paths) {
+    const update = this.db.prepare(`UPDATE assets AS p SET kind = 'photo'
+      WHERE p.source_id = ? AND p.source_path = ? AND p.kind = 'live'
+        AND EXISTS (SELECT 1 FROM assets v WHERE v.source_id = p.source_id
+          AND v.source_path = p.source_path || '#video' AND v.linked_to = p.id
+          AND v.kind = 'video' AND v.backup_status = 'failed')`);
+    transaction(this.db, () => {
+      for (const path of paths) update.run(sourceId, path);
+    });
+  }
+
   findByFilenameAndDate(sourceId, filename, capturedAt) {
     return (
       this.db

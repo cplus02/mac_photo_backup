@@ -432,9 +432,12 @@ function startBackup({ sourceId, dryRun = false, template, path: dir, failedOnly
       const byReason = [...downloadErrors].map(([reason, count]) => ({ reason, count }));
       onEvent({ type: 'download_summary', total: byReason.reduce((sum, r) => sum + r.count, 0), byReason });
     }
-    if (!dryRun && !signal.aborted) await linkLivePhotos(source, [...input.available, ...input.downloads]);
+    if (!dryRun && !signal.aborted) {
+      if (!summary.interrupted && input.staleLivePhotos?.length) db.correctStaleLivePhotos(sourceId, input.staleLivePhotos);
+      await linkLivePhotos(source, [...input.available, ...input.downloads]);
+    }
     return { summary, volumeUuid: targetResult?.info?.uuid || null, includedVideos: includeVideos, folder: dir };
-  }, () => send('backup:event', { type: 'waiting_scan', oneshot }));
+  }, kind => send('backup:event', { type: kind === 'autoVerify' ? 'waiting_verify' : 'waiting_scan', oneshot }));
 }
 
 ipcMain.handle('backup:start', (_e, opts) => startBackup(opts, false));
@@ -482,7 +485,7 @@ async function linkLivePhotos(source, assets) {
 
 /* ---------- 驗證備份：目標檔案被手動刪除 ---------- */
 function runVerify({ full = false } = {}, silent = false) {
-  return runJob('verify', async (signal, settings) => {
+  return runJob(silent ? 'autoVerify' : 'verify', async (signal, settings) => {
     const root = settings.backupRoot;
     const target = await volume.checkTarget(root, settings.backupVolumeUUID);
     if (!target.ok) {

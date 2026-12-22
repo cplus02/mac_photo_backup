@@ -96,7 +96,6 @@ async function refreshAll() {
     window.api.runs(),
   ]);
   state.settings = settings;
-  refreshRetryButton(sources);
   state.ruleDraft = { segments: JSON.parse(JSON.stringify(settings.ruleTemplate.segments)), active: 0 };
   state.target = target;
   state.sources = sources;
@@ -108,7 +107,7 @@ async function refreshAll() {
   renderDash();
   renderRuns();
   renderSettings();
-  await Promise.all([loadAssets(), loadDups()]);
+  await Promise.all([loadAssets(), loadDups(), refreshRetryButton(sources)]);
 }
 
 const PAGE_SIZE = 300;
@@ -1483,6 +1482,12 @@ function scanError(evt) {
 function handleBackupEvent(evt) {
   if (!evt || !evt.type) return;
   switch (evt.type) {
+    case 'waiting_verify':
+      if (workflow.job && !workflow.job.cancelled) {
+        workflow.job.waitingVerify = true;
+        progressLabel(t('等待背景驗證…'));
+      }
+      break;
     case 'waiting_scan':
       progressLabel(t('等待掃描…'));
       break;
@@ -1490,6 +1495,10 @@ function handleBackupEvent(evt) {
       scanError(evt);
       break;
     case 'scan':
+      if (workflow.job?.waitingVerify) {
+        workflow.job.waitingVerify = false;
+        if (!workflow.job.cancelled) progressLabel(t('掃描中…'));
+      }
       log('開始掃描…');
       break;
     case 'collecting':
@@ -2460,17 +2469,15 @@ async function runVerification(full) {
 function renderRetryLabel(count) {
   const btn = $('#btnRetryFailed');
   btn.dataset.count = count;
+  btn.className = 'btn' + (count ? ' warn' : '');
+  btn.disabled = count === 0;
   btn.textContent = '↻ ' + t('重試失敗') + (count ? ` (${count})` : '');
 }
 
 async function refreshRetryButton(sources) {
-  const btn = $('#btnRetryFailed');
-  if (!btn) return;
   try {
     const { count } = await retryTargets(sources);
-    btn.className = 'btn' + (count ? ' warn' : '');
     renderRetryLabel(count);
-    btn.disabled = count === 0;
   } catch { /* 計數失敗時保留原狀，按下重試會再查一次。 */ }
 }
 
@@ -2487,6 +2494,7 @@ async function retryFailed() {
   try {
     targets = await retryTargets(state.sources);
     if (!targets.count) {
+      renderRetryLabel(0);
       progressLabel(t('沒有失敗的項目'));
       return;
     }
@@ -2566,6 +2574,7 @@ const I18N_EN = {
   '刪除勾選（備份區）': 'Delete selected backups',
   '未完成': 'Incomplete', '部分完成': 'Partially complete', '完成': 'Complete',
   '掃描': 'Scan', '掃描中…': 'Scanning…', '等待掃描…': 'Waiting for scan…', '正在停止…': 'Stopping…',
+  '等待背景驗證…': 'Waiting for background verification…',
   '掃描失敗': 'Scan failed', '備份失敗': 'Backup failed', '下載失敗': 'Download failed', '複製失敗': 'Copy failed',
   '取消失敗': 'Cancellation failed', '新增': 'Added', '略過': 'Skipped', '已下載': 'Downloaded',
   '選擇已過期，請重新選取': 'Selection expired. Select again.',
@@ -2979,7 +2988,10 @@ async function boot() {
   });
   window.api.onVerifyEvent((evt) => {
     if (evt.type === 'progress') {
-      if (workflow.job?.kind === 'verify') progressLabel(t('驗證備份') + ' · ' + fmtNum(evt.checked) + ' / ' + fmtNum(evt.total));
+      const job = workflow.job;
+      if (job && !job.cancelled && (job.kind === 'verify' || job.waitingVerify)) {
+        progressLabel(t(job.waitingVerify ? '等待背景驗證…' : '驗證備份') + ' · ' + fmtNum(evt.checked) + ' / ' + fmtNum(evt.total));
+      }
     } else if (evt.type === 'done' && workflow.job?.kind !== 'verify' && evt.missing) {
       log(t('待重備') + ': ' + fmtNum(evt.missing), 'warn');
     }
