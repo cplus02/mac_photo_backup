@@ -6,8 +6,20 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const fsutil = require('./fsutil');
 const volume = require('./volume');
+const { ensureBackupDir, checkBackupDir } = require('./backup-path');
 const { sha256File } = require('./hash');
 const { buildDestSegments, normalizeTemplate } = require('./rule');
+
+/** 來源檔身分：用來確認雜湊與登記完成之間讀到的還是同一份內容。 */
+function readSourceIdentity(file, st) {
+  if (!st || !st.isFile()) {
+    throw new BackupError('source_not_regular_file', `來源不是一般檔案：${file}`, { file });
+  }
+  return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+}
+
+const sameSourceIdentity = (a, b) => !!a && !!b && a.dev === b.dev && a.ino === b.ino &&
+  a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 
 class BackupError extends Error {
   constructor(code, message, detail = {}) {
@@ -22,6 +34,19 @@ function emit(onEvent, payload) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 目標或來源在作業中斷線（含網路卷宗）時停下整個 job，已完成檔保留。
+const STOP_CODES = new Set([
+  'ENODEV', 'ENOENT', 'EIO', 'ENOSPC', 'ENXIO', 'ESTALE', 'ENOTCONN', 'ETIMEDOUT', 'ENETDOWN', 'EHOSTUNREACH',
+]);
+
+/** 取消後不得再把任何一筆計成成功或登記 done：每個成功點之前呼叫。 */
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  const err = new Error('已取消');
+  err.code = 'ABORT_ERR';
+  throw err;
+}
 
 /**
  * 雙軌備份。
@@ -54,9 +79,15 @@ async function runBackupLanes(opts) {
 
   const lazyTarget = typeof opts.ensureTarget === 'function';
   let target = null;
+  // 目標確認後鎖定身分；每一筆建立目錄、提交與登記完成前都再用它核對「還是同一個目標」。
+  let checkIdentity = null;
   const validateTarget = (result) => {
-    if (result.ok && expectedVolumeUuid && result.info?.uuid && result.info.uuid !== expectedVolumeUuid) {
-      result = { ...result, ok: false, reason: 'uuid_mismatch', expectedUuid: expectedVolumeUuid };
+    if (result.ok && expectedVolumeUuid) {
+      const actual = result.info?.uuid;
+      // 已綁定卷宗時查不到 UUID 不能當成吻合：無法證明還是同一顆碟就拒絕。
+      if (!actual || actual !== expectedVolumeUuid) {
+        result = { ...result, ok: false, reason: 'uuid_mismatch', uuidMissing: !actual, expectedUuid: expectedVolumeUuid };
+      }
     }
     if (!result.ok) {
       emit(onEvent, { type: 'target_error', reason: result.reason, target: result });
@@ -128,17 +159,46 @@ async function runBackupLanes(opts) {
     };
     const segments = buildDestSegments(template, meta);
     const destDir = path.join(root, ...segments);
-    const expectedDest = path.join(destDir, asset.filename);
+    // 目標上的一般檔且大小相符（lstat：symlink 不算副本）。
+    const isFileOfSize = async (file, size) => {
+      if (!file) return false;
+      const st = await fsp.lstat(file).catch((err) => {
+        if (err.code === 'ENOENT') return null;
+        throw err;
+      });
+      return !!st?.isFile() && st.size === size;
+    };
+    // 候選檔的父層必須還在目前目標內：只有缺層（missing_directory／ENOENT）當成「不存在」。
+    // 越界、symlink、跨裝置換碟或任何其他 I/O 錯誤一律往上拋，不能當成「沒有副本」而掩蓋異狀。
+    const parentOnTarget = async (file) => {
+      try {
+        await checkBackupDir(root, path.dirname(file), checkIdentity);
+        return true;
+      } catch (err) {
+        if (err.code === 'ENOENT' || err.message === 'missing_directory') return false;
+        throw err;
+      }
+    };
 
     try {
+      // 檔名只能是最後一節：不讓 ../、. 或 .. 把副本寫到目標目錄之外。
+      // 預覽同樣要驗（空名稱不能拿去 join 路徑）；驗過才組目的路徑，失敗由下方 catch 回報。
+      const name = asset.filename;
+      if (typeof name !== 'string' || !name || name === '.' || name === '..' || path.basename(name) !== name) {
+        throw new BackupError('invalid_filename', `檔名不合法：${name}`, { filename: name });
+      }
+      const expectedDest = path.join(destDir, name);
+
       const existing = db.findBySourcePath(source.id, asset.path);
       // 快速檢查必須是當前目標的同一來源版本。
       // （Photos 資產的 source_path 是 photos://<uuid>，實體檔在 filePath／dest_path）
       if (
         !dryRun && existing?.backup_status === 'done' && db.isDoneVersion(existing, asset) &&
         existing.dest_path &&
-        (await fsutil.existsWithSize(existing.dest_path, asset.size))
+        (await parentOnTarget(existing.dest_path)) &&
+        (await isFileOfSize(existing.dest_path, asset.size))
       ) {
+        throwIfAborted(signal);
         counters.skipped += 1;
         emit(onEvent, {
           type: 'skip',
@@ -166,7 +226,27 @@ async function runBackupLanes(opts) {
 
       const sourceFile = asset.filePath || asset.path; // Photos 資產的 path 是身分識別（photos://uuid）
       // 重建索引可能沒算 hash，舊 hash 也可能失效。索引只用來找候選，實際比對檔案。
+      // 雜湊前先取 stat（必須是一般檔案）：雜湊的是這一刻的內容，
+      // 之後要重用結果或登記完成前，再確認 dev/ino/size/mtime/ctime 沒變，避免把變動中的來源記成成功。
+      const sourceIdentity = readSourceIdentity(sourceFile, await fsp.stat(sourceFile));
       const sha256 = await sha256File(sourceFile);
+      const assertSourceUnchanged = async () => {
+        let after;
+        try {
+          after = readSourceIdentity(sourceFile, await fsp.stat(sourceFile));
+        } catch (err) {
+          if (err instanceof BackupError) throw err;
+          if (err.code === 'ENOENT') {
+            throw new BackupError('source_changed', `來源檔在備份過程中消失：${sourceFile}`, { file: sourceFile });
+          }
+          throw err;
+        }
+        if (!sameSourceIdentity(sourceIdentity, after)) {
+          throw new BackupError('source_changed', `來源檔在備份過程中變更：${sourceFile}`, {
+            file: sourceFile, before: sourceIdentity, after,
+          });
+        }
+      };
       const matchesSource = async (file) => {
         const st = await fsp.lstat(file).catch(err => {
           if (err.code !== 'ENOENT') throw err;
@@ -174,7 +254,14 @@ async function runBackupLanes(opts) {
         return st?.isFile() && st.size === asset.size && (await sha256File(file)) === sha256;
       };
       // 重建後的舊索引未必有卷宗 UUID；仍可直接核對當前目標內的同名檔。
-      if (path.resolve(sourceFile) !== expectedDest && await matchesSource(expectedDest)) {
+      if (
+        path.resolve(sourceFile) !== expectedDest &&
+        (await parentOnTarget(expectedDest)) && (await matchesSource(expectedDest))
+      ) {
+        // 登記 done 前再驗目錄與身分；來源核對放在最後一次目標核對之後，縮短「確認後又變更」的空窗。
+        await checkBackupDir(root, destDir, checkIdentity);
+        await assertSourceUnchanged(); // 沿用既有副本前，確認 hash 對應的還是同一份來源
+        throwIfAborted(signal); // 取消後不得再登記成功
         counters.skipped += 1;
         db.upsertAsset({
           source_id: source.id,
@@ -206,17 +293,49 @@ async function runBackupLanes(opts) {
         return 'ok';
       }
 
+      await assertSourceUnchanged(); // 去重決策建立在來源 hash 上，先確認來源沒變
       const twin = db.findDoneBySha(sha256);
       let destPath;
-      if (twin?.dest_path && twin.dest_path !== expectedDest && (await matchesSource(twin.dest_path))) {
+      if (
+        twin?.dest_path && twin.dest_path !== expectedDest &&
+        (await parentOnTarget(twin.dest_path)) && (await matchesSource(twin.dest_path))
+      ) {
+        // 登記 done 前再驗目錄與身分；來源核對放在最後一次目標核對之後，縮短「確認後又變更」的空窗。
+        await checkBackupDir(root, path.dirname(twin.dest_path), checkIdentity);
+        await assertSourceUnchanged(); // 計成功前確認來源仍是同一份內容
+        throwIfAborted(signal); // 取消後不得再登記成功
         destPath = twin.dest_path;
         counters.deduped += 1;
         counters.skipped += 1;
         emit(onEvent, { type: 'dedupe', index: copyDone + 1, total: totalCopy, asset: asset.path, dest: destPath });
       } else {
-        const targetPath = await fsutil.uniqueTargetPath(destDir, asset.filename);
-        const result = await fsutil.copyFileAtomic(sourceFile, targetPath, asset.size);
+        await ensureBackupDir(root, destDir, checkIdentity); // 目的目錄先建好（含身分核對），copyFileAtomic 不補建
+        let result = null;
+        let candidate = await fsutil.uniqueTargetPath(destDir, asset.filename);
+        // 找名字到提交之間可能有人寫入同名檔：EEXIST 代表不能覆寫，重新取唯一名再試。
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            // 第四個參數是來源 SHA-256；第五個參數在開暫存、提交與清暫存前都再核對目錄與身分。
+            result = await fsutil.copyFileAtomic(sourceFile, candidate, asset.size, sha256, {
+              signal,
+              guard: () => checkBackupDir(root, destDir, checkIdentity),
+            });
+            break;
+          } catch (err) {
+            if (err.code !== 'EEXIST' || attempt >= 8) throw err;
+            candidate = await fsutil.uniqueTargetPath(destDir, asset.filename);
+          }
+        }
         destPath = result.path;
+        // 計成功、登記 done 之前：目標內容正確、父層仍是同一個目標。
+        if (!(await matchesSource(destPath))) {
+          throw new BackupError('target_changed', `目標副本內容不符：${destPath}`, { file: destPath });
+        }
+        await checkBackupDir(root, destDir, checkIdentity);
+        // 核對副本要重讀整個大檔（可能數分鐘），期間來源仍可能被改寫；
+        // 因此來源核對放在最後一次目標核對之後、計成功之前，任何一次變更都不得記成 done。
+        await assertSourceUnchanged();
+        throwIfAborted(signal); // 取消後不得把已寫完的副本算成成功
         counters.copied += 1;
         counters.bytesCopied += result.size;
       }
@@ -255,6 +374,8 @@ async function runBackupLanes(opts) {
       });
       return 'ok';
     } catch (err) {
+      // 使用者取消造成的中斷不算失敗：不改寫索引狀態，也不把半途的項目記成失敗。
+      if (signal?.aborted || err.code === 'ABORT_ERR') return 'stop';
       counters.failed += 1;
       if (!dryRun && asset.path) {
         try {
@@ -271,9 +392,7 @@ async function runBackupLanes(opts) {
         }
       }
       emit(onEvent, { type: 'error', index: copyDone + 1, total: totalCopy, asset: asset.path, error: String(err.message || err) });
-      if (err.code === 'ENODEV' || err.code === 'ENOENT' || err.code === 'EIO' || err.code === 'ENOSPC') {
-        return 'stop'; // 裝置消失/斷線：停下整個 job，已完成檔保留
-      }
+      if (STOP_CODES.has(err.code)) return 'stop'; // 裝置消失/斷線：停下整個 job，已完成檔保留
       return 'failed';
     }
   };
@@ -345,6 +464,9 @@ async function runBackupLanes(opts) {
       target = lazyTarget ? await opts.ensureTarget() : await volume.checkTarget(root, expectedVolumeUuid);
       if (!signal?.aborted) {
         validateTarget(target);
+        // 驗證通過就立刻鎖定目標身分：之後換碟、換目錄或 symlink 都不再寫入。
+        // 沒有身分核對就沒有「同一個目標」的保證，因此這裡無條件呼叫，不退回空檢查。
+        if (!dryRun) checkIdentity = await volume.assertTargetIdentity(root, expectedVolumeUuid);
         // 等碟前只能用上次的投影。若實際卷宗不同，補回先前略過的來源。
         if (activate() && pendingOnly) {
           const keep = pendingFilter();

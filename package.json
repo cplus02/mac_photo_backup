@@ -1,7 +1,7 @@
 {
   "name": "photo-backup",
   "productName": "照片備份",
-  "version": "0.1.5",
+  "version": "0.1.6-beta.1",
   "description": "Mac 照片增量備份工具（Electron）",
   "main": "electron/main.js",
   "license": "MIT",

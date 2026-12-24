@@ -77,7 +77,7 @@ async function pathExists(target) {
  * 目標目錄不存在時嘗試建立——但只在「卷宗已經掛載」時才做。
  * /Volumes/<碟> 本身不存在代表外接碟沒接上，一律不建立（避免寫到內建碟）。
  */
-async function tryCreateRoot(root, expectedUuid) {
+async function tryCreateRoot(root, expectedUuid, probe = volumeInfo) {
   const parts = String(root).split('/').filter(Boolean);
   if (parts[0] === 'Volumes' && parts.length >= 2) {
     const volumePath = '/Volumes/' + parts[1];
@@ -85,11 +85,13 @@ async function tryCreateRoot(root, expectedUuid) {
   }
   let ancestor = path.dirname(String(root));
   while (ancestor !== '/' && !(await pathExists(ancestor))) ancestor = path.dirname(ancestor);
-  const info = await volumeInfo(ancestor);
+  const info = await probe(ancestor);
   if (!info.ok) return { ok: false, mounted: true, reason: 'volume_info_failed', root, error: info.error, info };
-  // 先核對卷宗再建立目錄，避免在「換錯的碟」上留下空目錄
-  if (expectedUuid && info.uuid && info.uuid !== expectedUuid) {
-    return { ok: false, mounted: true, reason: 'uuid_mismatch', root, info, expectedUuid };
+  // 先核對卷宗再建立目錄，避免在「換錯的碟」上留下空目錄。
+  // 已綁定 UUID 時，diskutil 成功卻回報沒有 UUID 一樣算無法確認——寧可拒絕也不要建錯地方。
+  if (expectedUuid) {
+    if (!info.uuid) return { ok: false, mounted: true, reason: 'uuid_mismatch', uuidMissing: true, root, info, expectedUuid };
+    if (info.uuid !== expectedUuid) return { ok: false, mounted: true, reason: 'uuid_mismatch', root, info, expectedUuid };
   }
   try {
     await fsp.mkdir(root, { recursive: true });
@@ -103,14 +105,14 @@ async function tryCreateRoot(root, expectedUuid) {
  * 寫入前驗證目標：路徑存在（或可安全建立）、屬於同一卷宗（UUID 相同）、可寫入。
  * 外接碟未連接時回傳 mounted:false —— 絕不改投其他位置。
  */
-async function checkTarget(root, expectedUuid) {
+async function checkTarget(root, expectedUuid, probe = volumeInfo) {
   if (!root) return { ok: false, mounted: false, reason: 'no_target' };
   let created = false;
   try {
     const st = await fsp.stat(root);
     if (!st.isDirectory()) return { ok: false, mounted: false, reason: 'not_directory' };
   } catch {
-    const made = await tryCreateRoot(root, expectedUuid);
+    const made = await tryCreateRoot(root, expectedUuid, probe);
     if (!made.ok) return made;
     created = true;
   }
@@ -119,7 +121,7 @@ async function checkTarget(root, expectedUuid) {
   } catch {
     return { ok: false, mounted: true, reason: 'not_writable', root };
   }
-  const info = await volumeInfo(root);
+  const info = await probe(root);
   const space = statfsSync(root);
   if (!info.ok) {
     // 取不到卷宗資訊（例如非 diskutil 管理的路徑）時，只有在需要核對 UUID 才算失敗
@@ -128,10 +130,62 @@ async function checkTarget(root, expectedUuid) {
     }
     return { ok: true, mounted: true, info: null, reason: 'volume_info_unavailable', root, ...space };
   }
-  if (expectedUuid && info.uuid && info.uuid !== expectedUuid) {
-    return { ok: false, mounted: true, reason: 'uuid_mismatch', root, info, expectedUuid, ...space };
+  if (expectedUuid) {
+    // 已綁定 UUID 時，「查不到 UUID」不能當成吻合：無法證明還是同一顆碟就拒絕。
+    if (!info.uuid) {
+      return { ok: false, mounted: true, reason: 'uuid_mismatch', uuidMissing: true, root, info, expectedUuid, ...space };
+    }
+    if (info.uuid !== expectedUuid) {
+      return { ok: false, mounted: true, reason: 'uuid_mismatch', root, info, expectedUuid, ...space };
+    }
   }
   return { ok: true, mounted: true, info, ...space, root, created };
+}
+
+function identityError(reason, detail) {
+  const err = new Error('目標身分不符：' + reason);
+  err.code = 'ENODEV';
+  err.reason = reason;
+  if (detail !== undefined) err.detail = detail;
+  return err;
+}
+
+/** 只觀察、不建立：symlink 不算目標目錄（避免換連結指到別的地方）。 */
+async function statRootIdentity(absolute) {
+  let st;
+  try {
+    st = await fsp.lstat(absolute);
+  } catch (err) {
+    throw identityError('root_missing', String((err && err.code) || (err && err.message) || err));
+  }
+  if (st.isSymbolicLink()) throw identityError('symlink_target');
+  if (!st.isDirectory()) throw identityError('not_directory');
+  return st;
+}
+
+/**
+ * 工作啟動時鎖定目標身分：記住 root 的裝置與 inode（必要時先核對 UUID），
+ * 回傳的函式在每次寫入前確認「同一路徑仍是同一個目錄」。不符一律拋 code ENODEV。
+ * 這裡不會建立目錄——外接碟沒接上就要失敗，不能改寫到別的位置。
+ */
+async function assertTargetIdentity(root, expectedUuid, probe = volumeInfo) {
+  if (!root || !path.isAbsolute(root)) throw identityError('no_target');
+  const absolute = path.resolve(root);
+  const first = await statRootIdentity(absolute);
+  if (expectedUuid) {
+    const info = await probe(absolute);
+    if (!info || !info.ok) throw identityError('volume_info_failed', info && info.error);
+    if (!info.uuid) throw identityError('uuid_missing');
+    if (info.uuid !== expectedUuid) throw identityError('uuid_mismatch');
+  }
+  const { dev, ino } = first;
+  return async () => {
+    const now = await statRootIdentity(absolute);
+    if (now.dev !== dev || now.ino !== ino) {
+      throw identityError('identity_changed', dev + ':' + ino + ' → ' + now.dev + ':' + now.ino);
+    }
+    return { dev, ino };
+  };
 }
 
 /**
@@ -189,4 +243,4 @@ async function deletionRoot(root, expectedUuid, probe = volumeInfo) {
   return { absolute, real, stat, uuid };
 }
 
-module.exports = { deletionRoot, volumeInfo, mountPointOf, checkTarget, waitForTarget, statfsSync, isInside };
+module.exports = { assertTargetIdentity, deletionRoot, volumeInfo, mountPointOf, checkTarget, waitForTarget, statfsSync, isInside };

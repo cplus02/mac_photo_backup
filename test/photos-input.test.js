@@ -10,6 +10,13 @@ const { makeFakeLibrary } = require('./helpers/photosLibrary');
 const { listLibraryAssets } = require('../core/photos');
 const { collectPhotosInput, withPhotosDownloads } = require('../electron/services/photos-input');
 
+// production 的 ensureTarget（volume.waitForTarget → checkTarget）會先在確認過的卷宗建立 root，
+// 之後才 assertTargetIdentity；替身若只回 ok:true，身分核對會撞 root_missing。
+const ensureTargetAt = root => async () => {
+  await fsp.mkdir(root, { recursive: true });
+  return { ok: true, root };
+};
+
 async function fixture(t) {
   const root = await makeTempDir('pb-input-');
   t.after(() => cleanup(root));
@@ -149,7 +156,7 @@ test('原生 Live：同 UUID 補 MOV，舊誤配、獨立影片與已完成的�
     const next = await collect();
     const donePaths = db.doneSourcePaths(source.id);
     return withPhotosDownloads({ ...opts, donePaths }, download => require('../core/backup').runBackupLanes({
-      db, source, root, onlyPending: true, pollMs: 1, ensureTarget: async () => ({ ok: true }),
+      db, source, root, onlyPending: true, pollMs: 1, ensureTarget: ensureTargetAt(root),
       assets: next.available.filter(a => a.path === parent.path), downloads: next.downloads.filter(a => a.photoPath),
       downloadFn(item) { donePaths.delete(item.path); return download(item); },
     }));
@@ -236,7 +243,7 @@ test('Live MOV 跟主圖歸檔但保留影片索引，同名未配對影片獨�
     const video = available.find(a => a.kind === 'video');
     const root = path.join(opts.pictures, String(paired));
     const result = await require('../core/backup').runBackupLanes({
-      db, source: registered, root, assets: available, ensureTarget: async () => ({ ok: true }),
+      db, source: registered, root, assets: available, ensureTarget: ensureTargetAt(root),
     });
     assert.equal(result.copied, 3);
     const row = db.findBySourcePath(registered.id, video.path);
@@ -339,10 +346,11 @@ async function laneFixture(t) {
     const downloads = input.downloads.filter(item => item.kind !== 'raw' && (!failed || failed.has(item.path)));
     if (downloads[0]?.path === photo.path) downloads[0].size = photo.size;
     const donePaths = db.doneSourcePaths(source.id);
+    const root = path.join(opts.pictures, disk);
     return withPhotosDownloads({ ...opts, donePaths }, async download => {
       const result = await require('../core/backup').runBackupLanes({
         db, source, downloads, onlyPending: true, pollMs: 1,
-        root: path.join(opts.pictures, disk), ensureTarget: async () => ({ ok: true }),
+        root, ensureTarget: ensureTargetAt(root),
         downloadFn(item) { donePaths.delete(item.path); return download(item); }, ...extra,
       });
       // 工作區尚未移除，確認 lane 本身已釋放所有匯出檔。

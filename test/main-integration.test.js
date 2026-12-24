@@ -108,7 +108,16 @@ test('原生配對：已備份照片只補 MOV，誤配不播放，缺片可重�
   const input = require('../electron/services/photos-input');
   deps.collect = input.collectPhotosInput;
   deps.backup = opts => require('../core/backup').runBackupLanes({ ...opts, pollMs: 1 });
-  deps['../core/volume'].waitForTarget = async () => ({ ok: true, info: { uuid: 'a' } });
+  // production 的 waitForTarget → checkTarget 會在確認卷宗後建立 root，替身照做才不會撞 root_missing。
+  deps['../core/volume'].waitForTarget = async () => {
+    await fs.mkdir(disk, { recursive: true });
+    return { ok: true, info: { uuid: 'a' } };
+  };
+  // 假 UUID 'a' 只存在於替身卷宗；身分核對改用注入的 probe，dev/ino 仍由真實目錄比對。
+  const volume = require('../core/volume');
+  const realAssertTargetIdentity = volume.assertTargetIdentity;
+  t.mock.method(volume, 'assertTargetIdentity', (target, uuid) =>
+    realAssertTargetIdentity(target, uuid, async () => ({ ok: true, uuid })));
   let exports = 0, deliver = false;
   deps.download = (opts, run) => input.withPhotosDownloads({ ...opts, pictures: root, exec: async script => {
     assert.match(script, /media item id "QQQQ-0002"/);
@@ -623,9 +632,17 @@ test('實際雙軌將掃描及下載錯誤寫入歷史；隔離設定不碰 Pict
   const { invoke, deps, source, events, db, settings } = await harness();
   settings.backupVolumeUUID = null;
   const mod = {};
+  const identities = [], guardCalls = [];
   // 載入實際雙軌，所有檔案與卷宗操作仍用替身，沒有可供複製的資產。
   vm.runInNewContext(readFileSync(require.resolve('../core/backup'), 'utf8'), {
-    module: mod, setTimeout, require: name => name === 'node:path' ? require(name) : name === './rule' ? deps['../core/rule'] : {},
+    module: mod, setTimeout, require: name => name === 'node:path' ? require(name) : name === './rule' ? deps['../core/rule']
+      : name === './volume' ? {
+        // 假卷宗：記下每次鎖定目標的 root 與預期 UUID，回傳實際雙軌在寫入前使用的身分檢查函式。
+        assertTargetIdentity: (root, expectedUuid) => {
+          identities.push([root, expectedUuid]);
+          return async () => { guardCalls.push(root); return {}; };
+        },
+      } : {},
   });
   deps.backup = opts => mod.exports.runBackupLanes({ ...opts, pollMs: 1 });
   deps['../core/volume'].waitForTarget = async () => ({ ok: true, info: { uuid: 'a' } });
@@ -638,6 +655,7 @@ test('實際雙軌將掃描及下載錯誤寫入歷史；隔離設定不碰 Pict
   await invoke('backup:start', { sourceId: 1 });
   assert.equal(runs[0].failed, 1);
   assert.equal(settings.backupVolumeUUID, 'a');
+  assert.deepEqual(identities, [['/A', null]]);
   source.kind = 'photos';
   deps.collect = () => ({ available: [], downloads: [{ path: 'photos://a', uuid: 'a' }] });
   deps.download = ({ pictures, downloadErrors, onEvent }, run) => {
@@ -653,4 +671,8 @@ test('實際雙軌將掃描及下載錯誤寫入歷史；隔離設定不碰 Pict
   assert.equal(runs[1].failed, 1);
   assert.equal(events.filter(e => e.type === 'download_error').length, 1);
   assert.ok(events.some(e => e.type === 'download_summary' && e.total === 1));
+  // 兩次都以假卷宗 /A 鎖定：第一次還沒有 UUID（null），等碟後補成 a 並沿用到第二次。
+  assert.deepEqual(identities, [['/A', null], ['/A', 'a']]);
+  // 回的檢查函式只在建立目錄、提交與登記完成前呼叫；本情境沒有可複製的資產，因此一次都沒用上。
+  assert.deepEqual(guardCalls, []);
 });
