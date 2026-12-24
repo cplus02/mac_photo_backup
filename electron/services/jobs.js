@@ -32,8 +32,12 @@ function createJobs() {
       finish();
     }
   }
+  /** 等目前的工作（含剛接手鎖的排隊者）全部結束；給 App 啟動批次等鎖用。 */
+  async function whenIdle() {
+    while (active) await active.done;
+  }
   return {
-    run, assertIdle,
+    run, assertIdle, whenIdle,
     get busy() { return Boolean(active); },
     cancel() {
       if (!active) return false;

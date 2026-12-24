@@ -29,6 +29,8 @@ const DEFAULT_SETTINGS = {
   targetWaitMs: 60000, // 外接碟上線可能要幾十秒，備份前最多等這麼久
   targetCheckWaitMs: 8000, // 畫面首次檢查的等待時間（開機後外接碟常要十幾秒才掛好）
   targetPollMs: 5000, // 之後背景每 5 秒重試，直到接上為止
+  scanPhotosOnStartup: false, // App 啟動時自動掃描已登記的 Photos 圖庫
+  scanFoldersOnStartup: false, // App 啟動時自動掃描已登記的資料夾來源
 };
 
 let win = null;
@@ -86,6 +88,22 @@ function patchSettings(patch) {
   return next;
 }
 
+/* ---------- App 啟動掃描：首次 initDb 時快照，之後不再重算 ---------- */
+let startupPlan = null;
+let startupBatch = null; // 進行中的批次：只留這批專屬的取消控制器，不碰共用的工作鎖訊號
+
+// 舊設定沒有這兩個鍵（undefined）一律視為關閉：只認嚴格 === true。
+function captureStartupScan() {
+  if (startupPlan) return startupPlan;
+  const settings = getSettings();
+  const allow = { photos: settings.scanPhotosOnStartup === true, folder: settings.scanFoldersOnStartup === true };
+  const sources = !allow.photos && !allow.folder ? [] : db.listSources()
+    .filter(s => allow[s.kind] && s.enabled && !s.temporary && !s.hidden)
+    .map(s => ({ id: s.id, path: s.path, kind: s.kind }));
+  startupPlan = { sources };
+  return startupPlan;
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1360,
@@ -112,6 +130,7 @@ async function initDb() {
   const dir = app.getPath('userData');
   await fsp.mkdir(dir, { recursive: true });
   db = openIndex(path.join(dir, 'index.db'));
+  captureStartupScan();
 }
 
 // 固定 userData 名稱（package.json name 改名後舊設定才不會讀不到）；測試可用環境變數導向暫存目錄
@@ -208,6 +227,7 @@ app.whenReady().then(async () => {
   if (pruned.length) send('scan:event', { type: 'pruned', removed: pruned.length, paths: pruned.map((r) => r.path).slice(0, 5) });
   Menu.setApplicationMenu(buildAppMenu());
   createWindow();
+  scheduleStartup();
 });
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
@@ -509,8 +529,26 @@ function runVerify({ full = false } = {}, silent = false) {
 }
 
 ipcMain.handle('backup:verify', (_e, opts) => runVerify(opts));
-app.whenReady().then(() => {
+/**
+ * App 啟動後的背景檢查：窗口建好才排 4000ms，先跑一輪 App 啟動掃描（不受 lastVerifyAt／備份碟影響），
+ * 再走既有的快速驗證。啟動當下正忙就等工作結束接手，不整批略過。
+ */
+function scheduleStartup() {
+  const opened = db; // 前 4 秒若匯入／重置成別的索引，就不要沿用這份計畫
   setTimeout(async () => {
+    if (!db || db !== opened) return;
+    if (startupPlan?.sources.length && jobs.busy) {
+      await jobs.whenIdle();
+      // 等待期間 App 可能已結束或索引被換掉，就不再沿用原本的掃描計畫。
+      if (!db || db !== opened) return;
+    }
+    if (startupPlan?.sources.length) {
+      const res = await runStartupScan().catch((error) => {
+        send('scan:event', { type: 'error', message: error.message });
+        return { interrupted: true };
+      });
+      if (res?.interrupted) return; // 掃描被取消就不接著驗證
+    }
     if (!db || jobs.busy || Date.now() - getSettings().lastVerifyAt < 3600000) return;
     try {
       await runVerify({}, true);
@@ -518,7 +556,7 @@ app.whenReady().then(() => {
       send('verify:event', { type: 'error', message: error.message });
     }
   }, 4000);
-});
+}
 
 /* ---------- 批次操作 ---------- */
 ipcMain.handle('assets:batch', async (_e, { ids, action } = {}) => {
@@ -742,30 +780,91 @@ async function registerAssets(source, assets, { signal, onEvent, onError }) {
   return { total: done, pairedVideos: registeredPairs };
 }
 
+/** 掃描並登記單一來源；手動重掃與 App 啟動掃描共用（不備份、不下載）。 */
+async function scanRegisteredSource(source, settings, scan, onEvent) {
+  onEvent({ type: 'start', label: source.label });
+  try {
+    const input = await collectInput(source, scan, settings);
+    const { total, pairedVideos } = await registerAssets(source, [...input.available, ...input.downloads], scan);
+    if (!scan.signal.aborted) {
+      if (input.nativeVideos?.length) db.syncNativeLivePhotos(source.id, input.nativeVideos);
+      db.touchSourceScan(source.id);
+    }
+    const result = { total, pairedVideos, available: input.available.length, missing: input.downloads.length,
+      scanErrors: scan.scanErrors.length, interrupted: scan.signal.aborted };
+    onEvent({ type: 'done', ...result, registered: total });
+    return result;
+  } catch (error) {
+    if (!scan.scanErrors.some(issue => issue.fatal)) onEvent({ type: 'error', message: error.message });
+    throw error;
+  }
+}
+
 function scanSource(sourceId) {
   const onEvent = events('scan:event', { sourceId });
   return runJob('scan', async (signal, settings) => {
     const source = db.getSource(sourceId);
     if (!source) throw new Error('找不到來源');
-    const scan = scanOptions(signal, onEvent);
-    onEvent({ type: 'start', label: source.label });
-    try {
-      const input = await collectInput(source, scan, settings);
-      const { total, pairedVideos } = await registerAssets(source, [...input.available, ...input.downloads], scan);
-      if (!signal.aborted) {
-        if (input.nativeVideos?.length) db.syncNativeLivePhotos(sourceId, input.nativeVideos);
-        db.touchSourceScan(sourceId);
-      }
-      const result = { total, pairedVideos, available: input.available.length, missing: input.downloads.length,
-        scanErrors: scan.scanErrors.length, interrupted: signal.aborted };
-      onEvent({ type: 'done', ...result, registered: total });
-      return result;
-    } catch (error) {
-      if (!scan.scanErrors.some(issue => issue.fatal)) onEvent({ type: 'error', message: error.message });
-      throw error;
-    }
+    // 拿到工作鎖才排除：4 秒內已開始的手動重掃，App 啟動批次不必再跑一次。
+    if (startupPlan) startupPlan.sources = startupPlan.sources.filter(item => item.id !== source.id);
+    return scanRegisteredSource(source, settings, scanOptions(signal, onEvent), onEvent);
   }, () => onEvent({ type: 'waiting_verify' }));
 }
+
+/**
+ * App 啟動掃描：整個批次只持有一個 scan job，逐筆重新核對來源身分與開關後沿用單筆掃描流程。
+ * 單筆失敗只記錄並繼續；取消則停止整批；不外插到既有作業前面。
+ */
+function runStartupScan() {
+  const plan = startupPlan;
+  startupPlan = null; // 批次只跑一次：拿到計畫就消耗掉，之後的手動重掃不會重播
+  if (!plan || !plan.sources.length) return Promise.resolve({ total: 0, scanned: 0, failed: 0, interrupted: false });
+  const onEvent = events('scan:event');
+  let scanned = 0, failed = 0;
+  return runJob('scan', async (jobSignal, settings) => {
+    const sources = plan.sources;
+    if (!sources.length) return { total: 0, scanned, failed, interrupted: false };
+    // 工作鎖的訊號與排隊中的手動備份共用，取消批次只能用這批專屬的控制器。
+    const controller = new AbortController();
+    startupBatch = controller;
+    const signal = AbortSignal.any([jobSignal, controller.signal]);
+    onEvent({ type: 'startup_start', total: sources.length });
+    let interrupted = false;
+    try {
+      for (const item of sources) {
+        if (signal.aborted) { interrupted = true; break; }
+        const source = db.getSource(item.id);
+        if (!source || source.path !== item.path || source.kind !== item.kind) continue;
+        if (source.kind !== 'photos' && source.kind !== 'folder') continue;
+        if (!source.enabled || source.temporary || source.hidden) continue;
+        const sourceEvent = events('scan:event', { sourceId: source.id });
+        try {
+          const result = await scanRegisteredSource(source, settings, scanOptions(signal, sourceEvent), sourceEvent);
+          // 中斷的那一筆不算掃完；掃到問題（含登記失敗）算失敗。
+          if (result.interrupted || signal.aborted) { interrupted = true; break; }
+          if (result.scanErrors) failed += 1;
+          else scanned += 1;
+        } catch {
+          failed += 1; // 錯誤事件已由掃描流程送出，這裡只記錄後繼續下一筆
+        }
+      }
+    } finally {
+      interrupted = interrupted || signal.aborted;
+      if (startupBatch === controller) startupBatch = null;
+      onEvent({ type: 'startup_end', interrupted, total: sources.length, scanned, failed });
+    }
+    return { total: sources.length, scanned, failed, interrupted };
+  });
+}
+
+/** 只取消 App 啟動掃描批次；批次已結束或過期的請求回 false，不會波及之後的手動作業。 */
+ipcMain.handle('scan:cancelStartup', () => {
+  const batch = startupBatch;
+  // 批次已結束（過期）或早就取消過就回 false；不呼叫 jobs.cancel，免得連排隊的手動備份一起取消。
+  if (!batch || batch.signal.aborted) return false;
+  batch.abort();
+  return true;
+});
 
 function scheduleScan(row) {
   setTimeout(() => {

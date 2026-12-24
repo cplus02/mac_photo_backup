@@ -5,14 +5,16 @@ const vm = require('node:vm');
 const { readFileSync } = require('node:fs');
 
 // 僅讀取程式碼。獨立的 Electron、檔案系統、計時器與索引替身，不啟動 App。
-async function harness(settings = { backupRoot: '/A', backupVolumeUUID: 'a' }, index) {
+async function harness(settings = { backupRoot: '/A', backupVolumeUUID: 'a' }, index, sources = null) {
   const handlers = new Map(), timers = new Map(), events = [], targets = [], ready = [];
   const source = { id: 1, kind: 'folder', path: '/src' };
+  // 選填 sources：啟動掃描需要真實的來源清單與逐筆查詢，其餘測例沿用單一來源。
+  const findSource = id => (sources ? sources.find(row => row.id === id) : source);
   const db = index || {
     getSetting: () => settings, setSetting: (_, value) => Object.assign(settings, value),
     activateTarget: (...args) => targets.push(args), pruneTemporarySources: () => [],
-    getSource: () => source, getOrCreateHiddenSource: () => source, touchSourceScan() {},
-    listSources: () => [], listDone: () => [{}], stats: () => ({ total: 0 }), doneSourcePaths: () => new Set(),
+    getSource: findSource, getOrCreateHiddenSource: () => source, touchSourceScan() {},
+    listSources: () => sources || [], listDone: () => [{}], stats: () => ({ total: 0 }), doneSourcePaths: () => new Set(),
   };
   const invoke = async (name, opts) => handlers.get(name)(null, opts);
   const electron = {
@@ -38,7 +40,7 @@ async function harness(settings = { backupRoot: '/A', backupVolumeUUID: 'a' }, i
     vm.runInNewContext(readFileSync(require.resolve('../electron/' + file), 'utf8'), {
       require(name) { assert.ok(Object.hasOwn(deps, name), name); return deps[name]; },
       __dirname: '/app', process: { env: { PHOTO_BACKUP_USER_DATA: '/userData' } },
-      setTimeout: (fn, ms) => timers.set(ms, fn), setImmediate,
+      setTimeout: (fn, ms) => timers.set(ms, fn), setImmediate, AbortController, AbortSignal,
     }, { filename: file + '.js' });
   }
   for (const fn of ready) await fn();
@@ -675,4 +677,314 @@ test('實際雙軌將掃描及下載錯誤寫入歷史；隔離設定不碰 Pict
   assert.deepEqual(identities, [['/A', null], ['/A', 'a']]);
   // 回的檢查函式只在建立目錄、提交與登記完成前呼叫；本情境沒有可複製的資產，因此一次都沒用上。
   assert.deepEqual(guardCalls, []);
+});
+
+/* ---------- 啟動掃描：設定與來源在 ready 前備妥，4 秒 timer 先掃描再快速驗證 ---------- */
+
+// 來源列比照 indexdb：一定帶 enabled / hidden / temporary。
+function startupSource(id, kind, sourcePath, extra = {}) {
+  return { id, kind, path: sourcePath, label: sourcePath, enabled: 1, hidden: 0, temporary: 0, ...extra };
+}
+
+// 啟動 timer 必須回傳可等待的 Promise，掃描與快速驗證都完成後才結束。
+async function runStartupTimer(timers) {
+  const timer = timers.get(4000);
+  assert.equal(typeof timer, 'function', '啟動後應排入 4 秒的啟動檢查');
+  await timer();
+}
+
+test('啟動掃描：兩個開關預設關閉，開啟其一不覆蓋另一個或既有目標設定', async () => {
+  const { api, invoke, settings } = await harness();
+  const defaults = await invoke('settings:get');
+  assert.equal(defaults.scanPhotosOnStartup, false);
+  assert.equal(defaults.scanFoldersOnStartup, false);
+  await api.settings.patch({ scanPhotosOnStartup: true });
+  let current = await api.settings.get();
+  assert.equal(current.scanPhotosOnStartup, true);
+  assert.equal(current.scanFoldersOnStartup, false);
+  assert.equal(current.backupRoot, '/A');
+  assert.equal(current.backupVolumeUUID, 'a');
+  await api.settings.patch({ scanFoldersOnStartup: true });
+  current = await api.settings.get();
+  assert.equal(current.scanPhotosOnStartup, true);
+  assert.equal(current.scanFoldersOnStartup, true);
+  await api.settings.patch({ scanPhotosOnStartup: false });
+  current = await invoke('settings:get');
+  assert.equal(current.scanPhotosOnStartup, false);
+  assert.equal(current.scanFoldersOnStartup, true);
+  assert.equal(current.backupRoot, '/A');
+  assert.equal(current.backupVolumeUUID, 'a');
+  assert.equal(settings.backupRoot, '/A');
+});
+
+test('啟動掃描：預設關閉時不掃描任何來源', async () => {
+  const sources = [startupSource(1, 'folder', '/src/on'), startupSource(2, 'photos', '/Library')];
+  const { timers, deps } = await harness({ backupRoot: '/A', backupVolumeUUID: 'a' }, undefined, sources);
+  const scanned = [];
+  deps.scan = path => { scanned.push(path); return []; };
+  deps.collect = source => { scanned.push(source.path); return { available: [], downloads: [] }; };
+  deps['../core/verify'].verifyBackup = async () => ({ checked: 1, total: 1 });
+  await runStartupTimer(timers);
+  assert.deepEqual(scanned, []);
+});
+
+test('啟動掃描：只掃已啟用、非隱藏、非暫存的 Photos 與資料夾來源，不觸發下載或備份', async () => {
+  const sources = [
+    startupSource(1, 'photos', '/Library'),
+    startupSource(2, 'folder', '/src/on'),
+    startupSource(3, 'photos', '/Library/off', { enabled: 0 }),
+    startupSource(4, 'folder', '/src/off', { enabled: 0 }),
+    startupSource(5, 'folder', '/src/hidden', { hidden: 1 }),
+    startupSource(6, 'folder', '/src/temporary', { temporary: 1 }),
+  ];
+  const settings = { backupRoot: '/A', backupVolumeUUID: 'a', scanPhotosOnStartup: true, scanFoldersOnStartup: true };
+  const { timers, deps, db, events } = await harness(settings, undefined, sources);
+  const scanned = [];
+  db.registerAsset = () => {};
+  deps.scan = path => { scanned.push(path); return []; };
+  deps.collect = source => { scanned.push(source.path); return { available: [], downloads: [{ path: 'photos://needs-download' }] }; };
+  deps.download = () => { throw new Error('啟動掃描不得下載'); };
+  deps.backup = () => { throw new Error('啟動掃描不得備份'); };
+  deps['../core/verify'].verifyBackup = async () => ({ checked: 1, total: 1 });
+  await runStartupTimer(timers);
+  assert.deepEqual([...scanned].sort(), ['/Library', '/src/on'].sort());
+  const scanEvents = type => events.filter(e => e.channel === 'scan:event' && e.type === type);
+  const started = scanEvents('startup_start');
+  const ended = scanEvents('startup_end');
+  assert.equal(started.length, 1);
+  assert.equal(started[0].total, 2);
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].scanned, 2);
+  assert.equal(ended[0].interrupted, false);
+  assert.ok(events.indexOf(started[0]) < events.indexOf(ended[0]));
+});
+
+test('啟動掃描：不需備份碟、lastVerifyAt 不限制掃描，且先掃描再快速驗證', async () => {
+  const sources = [startupSource(1, 'folder', '/src/a')];
+  const order = [];
+  // 最近才驗證過、備份碟離線：啟動掃描仍要跑，驗證則被跳過。
+  const offline = await harness(
+    { backupRoot: '/A', backupVolumeUUID: 'a', lastVerifyAt: Date.now(), scanFoldersOnStartup: true }, undefined, sources);
+  offline.deps.scan = path => { order.push('scan:' + path); return []; };
+  offline.deps['../core/volume'].checkTarget = async () => ({ ok: false, reason: 'offline' });
+  offline.deps['../core/verify'].verifyBackup = async () => { order.push('verify'); return { checked: 1, total: 1 }; };
+  await runStartupTimer(offline.timers);
+  assert.deepEqual(order, ['scan:/src/a']);
+
+  // 尚未驗證：掃描全部完成後才做 quick 驗證。
+  order.length = 0;
+  const online = await harness({ backupRoot: '/A', backupVolumeUUID: 'a', scanFoldersOnStartup: true }, undefined, sources);
+  online.deps.scan = path => { order.push('scan:' + path); return []; };
+  online.deps['../core/verify'].verifyBackup = async ({ mode }) => { order.push('verify:' + mode); return { checked: 1, total: 1 }; };
+  await runStartupTimer(online.timers);
+  assert.deepEqual(order, ['scan:/src/a', 'verify:quick']);
+});
+
+test('啟動掃描：單一來源失敗會回報錯誤，後續來源照常掃描', async () => {
+  const sources = [
+    startupSource(1, 'folder', '/src/bad'),
+    startupSource(2, 'photos', '/Library'),
+  ];
+  const settings = { backupRoot: '/A', backupVolumeUUID: 'a', scanPhotosOnStartup: true, scanFoldersOnStartup: true };
+  const { timers, deps, events } = await harness(settings, undefined, sources);
+  const scanned = [];
+  deps.scan = path => {
+    if (path === '/src/bad') throw new Error('boom');
+    scanned.push(path);
+    return [];
+  };
+  deps.collect = source => { scanned.push(source.path); return { available: [], downloads: [] }; };
+  deps['../core/verify'].verifyBackup = async () => ({ checked: 1, total: 1 });
+  await runStartupTimer(timers);
+  assert.deepEqual(scanned, ['/Library']);
+  const errors = events.filter(e => e.channel === 'scan:event' && e.type === 'error');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].sourceId, 1);
+  assert.match(errors[0].message, /boom/);
+  const ended = events.find(e => e.channel === 'scan:event' && e.type === 'startup_end');
+  assert.equal(ended.failed, 1);
+});
+
+test('啟動掃描：取消剩餘來源，批次完成後取消回傳 false', async () => {
+  const sources = [startupSource(1, 'folder', '/src/1'), startupSource(2, 'folder', '/src/2')];
+  const { invoke, timers, deps, events } = await harness(
+    { backupRoot: '/A', backupVolumeUUID: 'a', scanFoldersOnStartup: true }, undefined, sources);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const scanned = [];
+  deps.scan = path => { scanned.push(path); started.resolve(); return gate.promise; };
+  deps['../core/verify'].verifyBackup = async () => ({ checked: 1, total: 1 });
+  const background = timers.get(4000)();
+  await started.promise;
+  assert.equal(await invoke('scan:cancelStartup'), true);
+  gate.resolve([]);
+  await background;
+  assert.deepEqual(scanned, ['/src/1']);
+  const ended = events.find(e => e.channel === 'scan:event' && e.type === 'startup_end');
+  assert.equal(ended.interrupted, true);
+  assert.equal(await invoke('scan:cancelStartup'), false);
+});
+
+test('啟動掃描：備份排隊不插隊，手動重掃不重複執行', async () => {
+  const sources = [startupSource(1, 'folder', '/src/1'), startupSource(2, 'folder', '/src/2')];
+  const { api, timers, deps, events } = await harness(
+    { backupRoot: '/A', backupVolumeUUID: 'a', lastVerifyAt: Date.now(), scanFoldersOnStartup: true }, undefined, sources);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const scanned = [], backups = [];
+  deps.scan = path => { scanned.push(path); started.resolve(); return gate.promise; };
+  deps.backup = () => { backups.push('backup'); return { total: 0 }; };
+  deps.download = () => { throw new Error('啟動掃描不得下載'); };
+  const background = timers.get(4000)();
+  await started.promise;
+  // 備份可以排隊等掃描，但不得先執行；手動重掃在批次期間直接被鎖拒絕。
+  const backup = api.backupStart({ sourceId: 1 });
+  assert.deepEqual(scanned, ['/src/1']);
+  assert.ok(events.some(e => e.channel === 'backup:event' && e.type === 'waiting_scan'));
+  assert.equal(backups.length, 0);
+  await assert.rejects(api.scan(2), /工作/);
+  gate.resolve([]);
+  await background;
+  await backup;
+  // 啟動批次每個來源只掃一次，排隊的備份在批次結束後才掃描自己一次。
+  assert.deepEqual(scanned, ['/src/1', '/src/2', '/src/1']);
+  assert.equal(backups.length, 1);
+  // 批次結束後手動重掃只執行一次，不會重播啟動批次。
+  await api.scan(1);
+  assert.deepEqual(scanned, ['/src/1', '/src/2', '/src/1', '/src/1']);
+});
+
+test('啟動掃描：取消批次只停自己，已排隊的手動備份照常執行，晚到的取消不影響', async () => {
+  const sources = [startupSource(1, 'folder', '/src/1'), startupSource(2, 'folder', '/src/2')];
+  const { api, invoke, timers, deps, events } = await harness(
+    { backupRoot: '/A', backupVolumeUUID: 'a', lastVerifyAt: Date.now(), scanFoldersOnStartup: true }, undefined, sources);
+  const batchGate = Promise.withResolvers();
+  const batchStarted = Promise.withResolvers();
+  const backupGate = Promise.withResolvers();
+  const backupStarted = Promise.withResolvers();
+  const scanned = [], backups = [];
+  let hanging = true;
+  deps.scan = path => {
+    scanned.push(path);
+    // 只有啟動批次的第一筆會卡住；排隊的備份掃描直接完成。
+    if (hanging) { hanging = false; batchStarted.resolve(); return batchGate.promise; }
+    return [];
+  };
+  deps.backup = async opts => {
+    backups.push(opts.source.path);
+    backupStarted.resolve();
+    await backupGate.promise;
+    return { total: 0, copied: 0, skipped: 0, failed: 0 };
+  };
+  deps.download = () => { throw new Error('啟動掃描不得下載'); };
+  const background = timers.get(4000)();
+  await batchStarted.promise;
+  // 備份在啟動批次期間只能排隊，與批次共用同一把工作鎖。
+  const backup = api.backupStart({ sourceId: 1 });
+  assert.ok(events.some(e => e.channel === 'backup:event' && e.type === 'waiting_scan'));
+  assert.deepEqual(backups, []);
+  // 取消啟動批次：不得連帶取消排隊中的手動備份。
+  assert.equal(await invoke('scan:cancelStartup'), true);
+  assert.equal(await invoke('scan:cancelStartup'), false); // 同一批次重複取消回 false
+  batchGate.resolve([]);
+  await background;
+  const ended = events.find(e => e.channel === 'scan:event' && e.type === 'startup_end');
+  assert.equal(ended.interrupted, true);
+  // 批次未繼續：第二個來源完全沒掃。
+  assert.ok(!scanned.includes('/src/2'));
+  // 排隊的手動備份仍會執行到備份階段，代表它沒有被一起取消（被取消時會先回傳而不跑備份）。
+  const reachedBackup = await Promise.race([
+    backupStarted.promise.then(() => true),
+    backup.then(() => false),
+  ]);
+  assert.equal(reachedBackup, true, '已排隊的手動備份不得被啟動批次的取消波及');
+  // 晚到的取消（批次已結束）只回 false，不能動到正在跑的手動備份。
+  assert.equal(await invoke('scan:cancelStartup'), false);
+  backupGate.resolve();
+  const res = await backup;
+  assert.deepEqual(backups, ['/src/1']);
+  assert.ok(!res.summary.interrupted);
+  assert.deepEqual(scanned, ['/src/1', '/src/1']);
+});
+
+test('啟動掃描：兩種來源同時存在時，開關只掃自己那一種', async () => {
+  const sources = [startupSource(1, 'photos', '/Library'), startupSource(2, 'folder', '/src/f')];
+  const scannedWith = async settings => {
+    const { timers, deps } = await harness(settings, undefined, sources);
+    const scanned = [];
+    deps.scan = path => { scanned.push(path); return []; };
+    deps.collect = source => { scanned.push(source.path); return { available: [], downloads: [] }; };
+    deps['../core/verify'].verifyBackup = async () => ({ checked: 1, total: 1 });
+    await runStartupTimer(timers);
+    return scanned;
+  };
+  // 只開 Photos：資料夾來源即使存在也不掃。
+  assert.deepEqual(await scannedWith({ backupRoot: '/A', backupVolumeUUID: 'a', scanPhotosOnStartup: true }), ['/Library']);
+  // 只開資料夾：Photos 來源即使存在也不掃。
+  assert.deepEqual(await scannedWith({ backupRoot: '/A', backupVolumeUUID: 'a', scanFoldersOnStartup: true }), ['/src/f']);
+});
+
+test('啟動掃描：手動掃描佔用工作時批次等它結束，不重掃同一來源也不跳過其他來源', async () => {
+  const sources = [startupSource(1, 'folder', '/src/a'), startupSource(2, 'folder', '/src/b')];
+  const { api, timers, deps, events, settings } = await harness(
+    { backupRoot: '/A', backupVolumeUUID: 'a', scanFoldersOnStartup: true }, undefined, sources);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const scanned = [];
+  // 手動掃描 A 卡在 gate 上，模擬使用者在啟動計時器之前就先按了重掃。
+  deps.scan = path => { scanned.push(path); started.resolve(); return gate.promise; };
+  deps['../core/verify'].verifyBackup = async () => ({ checked: 1, total: 1 });
+  const scanEvents = type => events.filter(e => e.channel === 'scan:event' && e.type === type);
+  const manual = api.scan(1);
+  await started.promise;
+  const before = Date.now();
+  const background = runStartupTimer(timers);
+  try {
+    // 計時器觸發時手動掃描仍持有工作鎖：批次只能等，不能重掃 A，也不能整批跳過。
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(scanned, ['/src/a']);
+    assert.equal(scanEvents('startup_start').length, 0);
+    assert.equal(scanEvents('startup_end').length, 0);
+  } finally {
+    gate.resolve([]);
+  }
+  await manual;
+  await background;
+  // 手動掃描結束後才接手：A 已掃過不重掃，B 仍要掃一次。
+  assert.deepEqual(scanned, ['/src/a', '/src/b']);
+  const started2 = scanEvents('startup_start');
+  assert.equal(started2.length, 1);
+  assert.equal(started2[0].total, 1);
+  const ended = scanEvents('startup_end');
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].scanned, 1);
+  assert.equal(ended[0].failed, 0);
+  assert.ok(!ended[0].cancelled && !ended[0].interrupted);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(settings.lastVerifyAt >= before && settings.lastVerifyAt <= Date.now());
+});
+
+test('啟動掃描：批次前改路徑、停用或移除的來源略過，其餘照常掃描', async () => {
+  const sources = [
+    startupSource(1, 'folder', '/src/keep'),
+    startupSource(2, 'folder', '/src/moved'),
+    startupSource(3, 'folder', '/src/disabled'),
+    startupSource(4, 'folder', '/src/removed'),
+    startupSource(5, 'folder', '/src/keep2'),
+  ];
+  // 計畫在啟動時就快照；lastVerifyAt 近期內只驗證會被跳過，聚焦掃描批次。
+  const { timers, deps, events } = await harness(
+    { backupRoot: '/A', backupVolumeUUID: 'a', lastVerifyAt: Date.now(), scanFoldersOnStartup: true }, undefined, sources);
+  const scanned = [];
+  deps.scan = path => { scanned.push(path); return []; };
+  sources[1].path = '/src/moved-renamed';
+  sources[2].enabled = 0;
+  sources.splice(sources.findIndex(row => row.id === 4), 1);
+  await runStartupTimer(timers);
+  assert.deepEqual(scanned, ['/src/keep', '/src/keep2']);
+  const started = events.filter(e => e.channel === 'scan:event' && e.type === 'start');
+  assert.deepEqual(started.map(e => e.label), ['/src/keep', '/src/keep2']);
+  const ended = events.find(e => e.channel === 'scan:event' && e.type === 'startup_end');
+  assert.equal(ended.scanned, 2);
+  assert.equal(ended.failed, 0);
 });

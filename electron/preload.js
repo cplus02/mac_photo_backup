@@ -40,6 +40,8 @@ contextBridge.exposeInMainWorld('api', {
   },
 
   scan: (sourceId) => ipcRenderer.invoke('scan:start', { sourceId }),
+  // 只取消開機自動重掃批次；批次已結束會回 false，不會波及手動作業
+  cancelStartupScan: () => ipcRenderer.invoke('scan:cancelStartup'),
   backupStart: (opts) => ipcRenderer.invoke('backup:start', opts),
   backupOneShot: (dir, opts) => ipcRenderer.invoke('backup:oneshot', Object.assign({ path: dir }, opts || {})),
   backupCancel: () => ipcRenderer.invoke('backup:cancel'),

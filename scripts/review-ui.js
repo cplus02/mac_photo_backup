@@ -14,11 +14,14 @@ function preload(lang) {
   const root = '/Volumes/' + name + '/' + name;
   const filename = name + '.jpeg';
   const summary = { total: 1, copied: 1, skipped: 0, failed: 0 };
-  const fake = window.fake = { calls: [], result: {}, root, filename, failed: 12345 };
+  const fake = window.fake = { calls: [], patches: [], settings: { lang, backupRoot: root, ruleTemplate: { segments: [] } }, result: {}, root, filename, failed: 12345 };
   const noop = () => {};
   window.api = {
     appInfo: () => ({ version: 'test' }), ruleMeta: () => ({ tokens: [] }), rulePreview: () => ({ segments: [], warnings: [] }),
-    settings: { get: () => ({ lang, backupRoot: root, ruleTemplate: { segments: [] } }) },
+    settings: {
+      get: () => ({ ...fake.settings }),
+      patch(patch) { fake.patches.push(patch); Object.assign(fake.settings, patch); return { ...fake.settings }; },
+    },
     target: { check: () => ({ ok: true, info: { name } }) }, runs: () => [], treeCounts: () => ({}),
     sources: { list: () => [1, 2].map(id => ({ id, path: root + '/' + id, enabled: true, done: 123456, pending: 123456, temporary: id === 2 })) },
     assets: { stats: () => ({}), failed: async id => { if (fake.error) throw Error('mock retry'); return id === 1 ? fake.failed : 0; }, thumb: async () => null,
@@ -37,8 +40,133 @@ function preload(lang) {
       return fake.wait ? new Promise(resolve => { fake.finish = resolve; }) : { summary };
     },
     backupCancel() { fake.calls.push('cancel'); fake.finish({ summary: { ...summary, interrupted: true } }); },
+    cancelStartupScan() { fake.calls.push('cancelStartupScan'); },
   };
   window.confirm = () => true;
+}
+
+const startupScanBoxes = ['#optScanPhotosOnStartup', '#optScanFoldersOnStartup'];
+const startupScanKeys = ['scanPhotosOnStartup', 'scanFoldersOnStartup'];
+
+/** 啟動掃描選項的版面：最窄視窗下不得撐開或截斷卻沒有 tooltip，英文介面不得殘留中文。 */
+async function startupScanIssues(page, en) {
+  return page.evaluate(({ ids, en }) => {
+    const issues = [];
+    const tab = document.querySelector('#tab-settings');
+    const inputs = ids.map(id => document.querySelector(id));
+    if (inputs.some(el => !el)) return ['missing checkbox'];
+    const card = inputs[0].closest('.card');
+    if (!tab || tab.scrollWidth > tab.clientWidth) issues.push('settings overflow');
+    if (!card || card.getBoundingClientRect().right > innerWidth + 0.5) issues.push('option card overflow');
+    for (const input of inputs) {
+      const label = input.closest('label');
+      if (!label || !label.textContent.trim()) { issues.push('empty label'); continue; }
+      const text = label.textContent.replace(/\s+/g, ' ').trim();
+      const style = getComputedStyle(label);
+      if (style.textOverflow === 'ellipsis' && label.scrollWidth > label.clientWidth + 1 && label.title !== text) issues.push('truncated without tooltip: ' + text);
+      if (label.getBoundingClientRect().right > innerWidth + 0.5) issues.push('label overflow: ' + text);
+      if (!input.offsetHeight) issues.push('hidden checkbox: ' + text);
+      if (en && /[一-鿿]/.test(text)) issues.push('untranslated: ' + text);
+      if (!en && !/[一-鿿]/.test(text)) issues.push('missing zh label: ' + text);
+    }
+    return issues;
+  }, { ids: startupScanBoxes, en });
+}
+
+/** 兩個啟動掃描選項：預設關、各自獨立儲存、離開設定頁再回來要由存檔值重畫。 */
+async function reviewStartupScanSettings(page, en, check) {
+  await page.click('[data-tab=settings]');
+  if (await page.locator(startupScanBoxes.join(',')).count() !== 2) {
+    check(false, 'startup scan checkboxes missing');
+    return;
+  }
+  await page.evaluate(() => { fake.patches = []; });
+  check(await page.evaluate(({ ids, keys }) => ids.every(id => document.querySelector(id).checked === false) && keys.every(key => !(key in fake.settings)), { ids: startupScanBoxes, keys: startupScanKeys }), 'startup scan default off');
+  await page.click(startupScanBoxes[0]);
+  await page.waitForFunction(key => fake.settings[key] === true, startupScanKeys[0]);
+  check(await page.evaluate(({ ids, keys }) => fake.settings[keys[0]] === true && !(keys[1] in fake.settings) && !document.querySelector(ids[1]).checked, { ids: startupScanBoxes, keys: startupScanKeys }), 'startup photos toggle independent');
+  await page.click(startupScanBoxes[1]);
+  await page.waitForFunction(key => fake.settings[key] === true, startupScanKeys[1]);
+  check(await page.evaluate(keys => keys.every(key => fake.settings[key] === true), startupScanKeys), 'startup folders toggle independent');
+  check(await page.evaluate(() => fake.patches.filter(patch => 'scanPhotosOnStartup' in patch || 'scanFoldersOnStartup' in patch).length === 2), 'startup scan saved once per toggle');
+  await page.click(startupScanBoxes[0]);
+  await page.waitForFunction(key => fake.settings[key] === false, startupScanKeys[0]);
+  check(await page.evaluate(keys => fake.settings[keys[0]] === false && fake.settings[keys[1]] === true, startupScanKeys), 'startup photos toggle off independent');
+  await page.click('[data-tab=sources]');
+  await page.click('[data-tab=settings]');
+  await page.waitForFunction(ids => document.querySelector(ids[0]).checked === false && document.querySelector(ids[1]).checked === true, startupScanBoxes).catch(() => {});
+  check(await page.evaluate(ids => document.querySelector(ids[0]).checked === false && document.querySelector(ids[1]).checked === true, startupScanBoxes), 'startup settings redraw from stored values');
+  for (const issue of await startupScanIssues(page, en)) check(false, 'startup scan layout: ' + issue);
+}
+
+/** 啟動掃描只有整批期間才顯示取消鈕，且取消不得影響手動備份。 */
+async function reviewStartupScanProgress(page, en, check) {
+  // 取消鈕與進度列都在備份來源頁，直接切過去，不以隱藏分頁的狀態判斷。
+  await page.click('[data-tab=sources]');
+  const cancelLabel = en ? 'Cancel startup rescan' : '取消自動重掃';
+  const hidden = () => page.evaluate(() => {
+    const el = document.querySelector('#btnCancelStartupScan');
+    return !el || !el.offsetParent || getComputedStyle(el).visibility === 'hidden';
+  });
+  // 進度列的高度不能因為取消鈕出現而改變。
+  const headHeight = () => page.evaluate(() => document.querySelector('#tab-sources .prog-head').getBoundingClientRect().height);
+  const locked = () => page.evaluate(() => [...document.querySelectorAll('#srcBody [data-act=rescan], #srcBody [data-act=remove]')]
+    .every(btn => btn.disabled));
+  const startButton = () => page.evaluate(() => {
+    const btn = document.querySelector('#btnStartBackup');
+    return { disabled: btn.disabled, cancelling: btn.classList.contains('cancel'), text: btn.textContent.trim() };
+  });
+  const labelText = () => page.evaluate(() => document.querySelector('#progLabel').textContent);
+  const backupIds = () => page.evaluate(() => fake.calls.filter(call => typeof call === 'number'));
+
+  await page.evaluate(() => { fake.calls = []; fake.wait = false; });
+  const beforeHeight = await headHeight();
+  check(await hidden(), 'startup cancel visible before startup scan');
+  check(!(await locked()), 'row actions enabled before startup scan');
+  await page.evaluate(() => fake.scanEvent({ type: 'startup_start' }));
+  await page.waitForFunction(() => !!document.querySelector('#btnCancelStartupScan')?.offsetParent);
+  check(!(await hidden()), 'startup cancel hidden during startup scan');
+  check(await page.evaluate(text => document.querySelector('#btnCancelStartupScan').textContent.trim() === text, cancelLabel), 'startup cancel label translated');
+  check(Math.abs(await headHeight() - beforeHeight) < 0.5, 'progress row height unchanged by startup cancel');
+  check(await locked(), 'row rescan/remove locked during startup scan');
+  await page.evaluate(() => { fake.scanEvent({ type: 'start', sourceId: 1 }); fake.scanEvent({ type: 'done', sourceId: 1 }); });
+  check(!(await hidden()), 'startup cancel hidden after a single file');
+  await page.click('#btnCancelStartupScan');
+  check(await page.evaluate(() => fake.calls.filter(call => call === 'cancelStartupScan').length === 1), 'startup cancel must call cancelStartupScan only once');
+  check(await page.evaluate(() => !fake.calls.includes('cancel')), 'startup cancel must not cancel the manual job');
+  await page.evaluate(() => fake.scanEvent({ type: 'startup_end' }));
+  await page.waitForFunction(() => !document.querySelector('#btnCancelStartupScan')?.offsetParent);
+  check(await hidden(), 'startup cancel visible after startup scan ends');
+  check(!(await locked()), 'row actions restored after startup scan');
+
+  // 兩來源整批：點全域開始備份後，收到 startup_end 前不得逐來源調用 backupStart。
+  await page.evaluate(() => { fake.calls = []; });
+  await page.evaluate(() => fake.scanEvent({ type: 'startup_start', total: 2 }));
+  await page.waitForFunction(() => !!document.querySelector('#btnCancelStartupScan')?.offsetParent);
+  await page.click('#btnStartBackup');
+  await page.waitForFunction(() => document.querySelector('#btnStartBackup').classList.contains('cancel'));
+  // 按鈕等候：備份已排隊，進度列顯示等待掃描，尚未呼叫 backupStart。
+  check(await labelText() === (en ? 'Waiting for scan…' : '等待掃描…'), 'startup wait label');
+  const waiting = await startButton();
+  check(!waiting.disabled && waiting.cancelling && waiting.text === (en ? 'Cancel' : '取消'), 'startup wait start button');
+  check(await locked(), 'row rescan/remove locked while waiting for startup scan');
+  check((await backupIds()).length === 0, 'backup started before startup_end');
+  await page.evaluate(() => {
+    fake.scanEvent({ type: 'start', sourceId: 1 });
+    fake.scanEvent({ type: 'done', sourceId: 1 });
+    fake.scanEvent({ type: 'start', sourceId: 2 });
+    fake.scanEvent({ type: 'error', sourceId: 2, message: 'mock scan' });
+  });
+  check((await backupIds()).length === 0, 'single source events released the waiting backup');
+  await page.evaluate(() => fake.scanEvent({ type: 'startup_end', interrupted: false, total: 2, scanned: 2, failed: 1 }));
+  await page.waitForFunction(() => [1, 2].every(id => fake.calls.includes(id)));
+  await page.waitForFunction(() => !document.querySelector('#btnStartBackup').classList.contains('cancel'));
+  check(JSON.stringify(await backupIds()) === '[1,2]', 'backup must start once per enabled source after startup_end');
+  const restored = await startButton();
+  check(!restored.disabled && !restored.cancelling && restored.text === (en ? 'Start backup' : '開始備份'), 'start button restored after startup scan');
+  check(!(await locked()), 'row rescan/remove unlocked after startup scan');
+  check(await hidden(), 'startup cancel hidden after startup batch ends');
+  await page.evaluate(() => { fake.calls = []; });
 }
 
 async function reviewLivePhoto(page, en, clip) {
@@ -268,7 +396,11 @@ async function review(browser, lang, clip) {
       el.title === el.textContent && el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis');
   }), 'dashboard overflow or tooltip');
   if (clip) await reviewLivePhoto(page, en, clip);
+  await reviewStartupScanSettings(page, en, check);
+  await reviewStartupScanProgress(page, en, check);
   await page.setViewportSize({ width: 1181, height: 640 });
+  await page.click('[data-tab=settings]');
+  for (const issue of await startupScanIssues(page, en)) check(false, 'startup scan wide layout: ' + issue);
   await page.click('[data-tab=sources]');
   await inspect();
   console.log(lang, errors.length ? [...new Set(errors)] : 'PASS');

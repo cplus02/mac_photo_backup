@@ -17,6 +17,8 @@ const state = {
   total: 0,
   tree: { rows: [], total: 0 },
   loadingMore: false,
+  // App 啟動自動重掃整批進行中：只鎖每列操作與互斥按鈕、顯示取消鈕，不佔用手動備份。
+  startupScan: false,
   stats: null,
   runs: [],
   filter: { status: 'all', kind: 'all', search: '', year: '', date: '', camera: '', from: '', to: '', sort: 'date_desc' },
@@ -283,6 +285,8 @@ function fmtScanTime(iso) {
 }
 
 function renderSources() {
+  // 整批自動重掃時逐列重掃／移除會和批次衝突，先鎖住（不影響備份）。
+  const rowLock = state.startupScan ? ' disabled' : '';
   const rows = state.sources.map((s) => {
     const kindTag = (s.kind === 'photos' ? 'Photos' : t('資料夾')) + (s.temporary ? ' · ' + t('臨時') : '');
     const kindClass = s.kind === 'photos' ? 'photos' : 'folder';
@@ -302,9 +306,9 @@ function renderSources() {
       '<td class="mono src-num">' + fmtNum(s.pending) + '</td>' +
       '<td><div class="act-cell">' +
       '<button class="btn small act-a ' + (s.enabled ? 'warn' : '') + '" data-act="toggle" data-id="' + s.id + '">' + (s.enabled ? '<i class="fa-solid fa-pause"></i> ' + t('停用') : '<i class="fa-solid fa-play"></i> ' + t('啟用')) + '</button>' +
-      '<button class="btn small act-b" data-act="rescan" data-id="' + s.id + '"><i class="fa-solid fa-arrows-rotate"></i> ' + t('重掃') + '</button>' +
+      '<button class="btn small act-b" data-act="rescan" data-id="' + s.id + '"' + rowLock + '><i class="fa-solid fa-arrows-rotate"></i> ' + t('重掃') + '</button>' +
       '<button class="btn small primary pri" data-act="backup" data-id="' + s.id + '"><i class="fa-solid fa-cloud-arrow-up"></i> ' + t('備份') + '</button>' +
-      '<button class="btn small act-a cancel" data-act="remove" data-id="' + s.id + '"><i class="fa-solid fa-trash-can"></i> ' + t('移除') + '</button>' +
+      '<button class="btn small act-a cancel" data-act="remove" data-id="' + s.id + '"' + rowLock + '><i class="fa-solid fa-trash-can"></i> ' + t('移除') + '</button>' +
       '</div></td></tr>'
     );
   });
@@ -1306,6 +1310,8 @@ function renderSettings() {
   renderSegments();
   renderShortcuts();
   $('#optVideos').checked = state.settings.includeVideos !== false;
+  $('#optScanPhotosOnStartup').checked = state.settings.scanPhotosOnStartup === true;
+  $('#optScanFoldersOnStartup').checked = state.settings.scanFoldersOnStartup === true;
   $('#optDownload').checked = state.settings.downloadMissing !== false;
   $('#optDhash').checked = state.settings.dhashThreshold !== null;
   updatePreview();
@@ -1495,8 +1501,54 @@ function reportSource(s) {
 }
 
 function scanError(evt) {
-  if (workflow.job && !workflow.job.stopWaiting) workflow.job.scanErrors++;
+  // App 啟動自動重掃整批的錯誤只記錄，不計入手動備份的失敗數／部分完成判定。
+  if (workflow.job && !workflow.job.stopWaiting && !state.startupScan) workflow.job.scanErrors++;
   log(t('掃描失敗') + ': ' + (evt.path || '') + ' ' + (evt.message || evt.error || evt.code), 'warn');
+}
+
+/** 自動重掃期間暫時停用的互斥／危險操作按鈕（不禁用開始備份、取消重掃與設定）。 */
+const STARTUP_SCAN_LOCKS = ['#btnVerify', '#btnDbRebuild', '#btnDbImport', '#btnDupScan', '#btnPickRoot', '#btnAddSource', '#btnAddPhotos',
+  '#btnClearBackup', '#btnResetDb', '#btnResetAll'];
+// 只記下這次停用的按鈕，復原時才不會把原本就禁用的按鈕打開。
+const startupScanLocked = new Set();
+
+/** 依參數停用或復原互斥按鈕；選單等繞過點擊的路徑由 verifyBackup() 另外擋掉。 */
+function lockStartupScanButtons(running) {
+  for (const sel of STARTUP_SCAN_LOCKS) {
+    const btn = $(sel);
+    if (!btn) continue;
+    if (running) {
+      if (btn.disabled) continue;
+      btn.disabled = true;
+      startupScanLocked.add(sel);
+    } else if (startupScanLocked.delete(sel)) {
+      btn.disabled = false;
+    }
+  }
+}
+
+/** 整批自動重掃期間：顯示取消鈕並鎖住每列重掃／移除；不動 busy、不切頁。 */
+function setStartupScanRunning(running) {
+  state.startupScan = !!running;
+  lockStartupScanButtons(state.startupScan);
+  const btn = $('#btnCancelStartupScan');
+  if (btn) {
+    btn.hidden = !running;
+    btn.disabled = false;
+  }
+  renderSources();
+}
+
+/** 整批結束只摘要一次（批次末尾才刷新），取消或失敗要標成未完成／部分完成。 */
+function reportStartupScan(evt) {
+  const cancelled = !!(evt.interrupted || evt.cancelled);
+  const failed = evt.failed || 0;
+  const status = cancelled ? t('未完成') : failed ? t('部分完成') : t('完成');
+  const counts = evt.total ? t('已重掃 {n} / {m} 個來源').replace('{n}', fmtNum(evt.scanned || 0)).replace('{m}', fmtNum(evt.total)) : '';
+  const summary = [status, counts, failed ? t('掃描失敗') + ' ' + fmtNum(failed) : ''].filter(Boolean).join(' · ');
+  // 手動備份正在等這批掃描時，別把它的進度標籤蓋掉。
+  if (!workflow.job) progressLabel(summary);
+  log(t('掃描') + ' · ' + summary, cancelled || failed ? 'warn' : '');
 }
 
 function setWaitingVerify(waiting) {
@@ -1788,6 +1840,7 @@ function bindUi() {
     if (!btn) return;
     const id = Number(btn.dataset.id);
     const act = btn.dataset.act;
+    if (state.startupScan && (act === 'remove' || act === 'rescan')) return; // 整批自動重掃中
     if (act === 'remove') {
       const src = state.sources.find((s) => s.id === id);
       if (!window.confirm('移除來源「' + ((src && (src.label || src.path)) || id) + '」？\n索引內此來源的資料也會一併移除，備份目標區的檔案不受影響。')) return;
@@ -1925,6 +1978,14 @@ function bindUi() {
   });
 
   $('#btnStartBackup').addEventListener('click', () => startBackup(null));
+  $('#btnCancelStartupScan').addEventListener('click', async () => {
+    if (!state.startupScan) return;
+    // 只取消 App 啟動掃描批次；不可用 backupCancel，否則會誤取消手動備份。
+    $('#btnCancelStartupScan').disabled = true;
+    progressLabel(t('正在停止…'));
+    try { await window.api.cancelStartupScan(); }
+    catch (err) { log(t('取消失敗') + ': ' + err.message, 'warn'); }
+  });
   $('#btnRefresh').addEventListener('click', () => loadAssets());
 
   $('#statusSel').addEventListener('change', (e) => {
@@ -2451,7 +2512,8 @@ function showDupCompare(group) {
 /* ---------- 驗證備份 / 失敗重試 ---------- */
 function verifyBackup() {
   const dialog = $('#verifyDialog');
-  if (state.busy || dialog.open) return;
+  // 自動重掃進行中不開放驗證；菜單觸發不經過按鈕的 disabled，要在這裡擋。
+  if (state.startupScan || state.busy || dialog.open) return;
   dialog.returnValue = '';
   dialog.onclose = () => {
     if (['quick', 'full'].includes(dialog.returnValue)) runVerification(dialog.returnValue === 'full');
@@ -2672,6 +2734,12 @@ const I18N_EN = {
   '播放 Live Photo（L）': 'Play Live Photo (L)',
   '停止 Live Photo（L）': 'Stop Live Photo (L)',
   '無法播放 Live Photo': 'Unable to play Live Photo',
+  '啟動時自動重掃照片圖庫': 'Rescan Photos library on launch',
+  '啟動時自動重掃資料夾來源': 'Rescan folder sources on launch',
+  '僅重掃已啟用的常駐來源，不會下載或備份。': 'Only rescans enabled permanent sources; nothing is downloaded or backed up.',
+  '取消自動重掃': 'Cancel startup rescan',
+  '自動重掃已啟用來源': 'Rescanning enabled sources', '{n} 個來源': '{n} sources',
+  '已重掃 {n} / {m} 個來源': 'Rescanned {n} / {m} sources',
 };
 
 function t(zh) {
@@ -2714,6 +2782,14 @@ function applyLanguage(lang) {
     ['#btnToggleLog', $('#logBox').hidden ? '顯示記錄' : '隱藏記錄']]) {
     $(selector).lastChild.nodeValue = ' ' + t(key);
   }
+  for (const [selector, key] of [['#lblScanPhotosOnStartup', '啟動時自動重掃照片圖庫'], ['#lblScanFoldersOnStartup', '啟動時自動重掃資料夾來源'],
+    ['#startupScanNote', '僅重掃已啟用的常駐來源，不會下載或備份。'], ['#btnCancelStartupScan', '取消自動重掃']]) {
+    const el = $(selector);
+    if (el) el.textContent = t(key);
+  }
+  // 說明文字在窄版會截斷，tooltip 必須是同語言全文。
+  const startupNote = $('#startupScanNote');
+  if (startupNote) startupNote.title = t('僅重掃已啟用的常駐來源，不會下載或備份。');
   if (!state.dupSelection.size) $('#btnDupDelete').textContent = t('刪除勾選（備份區）');
   $('#btnVerify').title = t('驗證備份');
   $('#btnOneShot').title = t('選一個資料夾，掃描＋備份一次就好，不留長期來源');
@@ -2914,6 +2990,8 @@ function scheduleSaveRule() {
 function bindAutosave() {
   for (const [id, key] of [
     ['optVideos', 'includeVideos'],
+    ['optScanPhotosOnStartup', 'scanPhotosOnStartup'],
+    ['optScanFoldersOnStartup', 'scanFoldersOnStartup'],
     ['optDownload', 'downloadMissing'],
     ['optDhash', 'dhashThreshold'],
   ]) {
@@ -2955,12 +3033,28 @@ async function boot() {
   state.rule = await window.api.ruleMeta();
 
   window.api.onScanEvent((evt) => {
+    if (evt.type === 'startup_start') {
+      // 整批自動重掃：顯示取消鈕、鎖列操作，但不 busy、不切頁、不影響開始備份。
+      setStartupScanRunning(true);
+      workflow.scanStarted();
+      log(t('自動重掃已啟用來源') + ' · ' + t('{n} 個來源').replace('{n}', fmtNum(evt.total)));
+      if (!workflow.job) progressLabel(t('掃描中…'));
+      return;
+    }
+    if (evt.type === 'startup_end') {
+      setStartupScanRunning(false);
+      reportStartupScan(evt);
+      workflow.scanEnded(); // 批次結束才放行等待中的備份
+      refreshAll().catch(() => {});
+      return;
+    }
     if (evt.type === 'waiting_verify') return setWaitingVerify(true);
     if (evt.type === 'start') {
       setWaitingVerify(false);
       workflow.scanStarted();
     }
-    if (evt.type === 'done' || evt.type === 'error' || evt.fatal) workflow.scanEnded();
+    // 整批自動重掃時，單筆 done/error/fatal 只代表一個來源，不能提早解除等待。
+    if (!state.startupScan && (evt.type === 'done' || evt.type === 'error' || evt.fatal)) workflow.scanEnded();
     if (evt.type === 'scan_error' || evt.type === 'error') scanError(evt);
     if (evt.type === 'collecting' || evt.type === 'registering') {
       scanFileProgress(evt);
@@ -2972,8 +3066,11 @@ async function boot() {
     else if (evt.type === 'pruned') {
       log('已清理 ' + fmtNum(evt.removed) + ' 個失效的臨時來源（' + (evt.paths || []).join('、') + '）');
     } else if (evt.type === 'done') {
-      if (!state.busy) reportScan(evt);
-      refreshAll().catch(() => {});
+      // 整批自動重掃避免逐來源 refreshAll，統一在 startup_end 刷新。
+      if (!state.startupScan) {
+        if (!state.busy) reportScan(evt);
+        refreshAll().catch(() => {});
+      }
     }
   });
   window.api.onBackupEvent(handleBackupEvent);

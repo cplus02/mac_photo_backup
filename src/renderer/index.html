@@ -59,7 +59,7 @@
     <div class="pathbox" style="margin-bottom:12px"><span>備份目標</span><span class="mono" data-dest-path>—</span><span class="pill mut" data-dest-pill>—</span><span class="spacer"></span><button class="btn small accent" id="btnRecheckTarget"><i class="fa-solid fa-arrows-rotate"></i> 重新檢查</button><button class="btn small" data-goto="settings">變更…</button></div>
     <table class="sources-table"><colgroup><col><col class="c-status"><col class="c-num"><col class="c-num"><col class="c-act"></colgroup>
      <thead><tr><th>來源</th><th>狀態</th><th>已備份</th><th>未備份</th><th>操作</th></tr></thead><tbody id="srcBody"></tbody></table>
-    <h3 class="sec">進度 <span class="mono" id="progLabel" style="color:var(--dim)"></span></h3>
+    <h3 class="sec prog-head">進度 <span class="mono" id="progLabel"></span><button class="btn small" id="btnCancelStartupScan" hidden>取消自動重掃</button></h3>
     <div class="progrow"><span class="prog-lbl">備份</span><div class="progress"><i id="progBar" style="width:0%"></i></div><span class="prog-num" id="progCopy">—</span></div>
     <div class="progrow" id="progDlRow" hidden><span class="prog-lbl">下載</span><div class="progress"><i id="progDlBar" style="width:0%"></i></div><span class="prog-num" id="progDl">—</span></div>
     <div class="log-head"><h3 class="sec">記錄</h3><span class="mono" id="logHint" style="color:var(--dim)"></span><button class="btn small" id="btnToggleLog"><i class="fa-solid fa-terminal"></i> 顯示記錄</button></div>
@@ -175,6 +175,9 @@
     <h3 class="sec">選項</h3>
     <div class="card" style="display:grid;gap:10px">
      <label class="switch"><input type="checkbox" id="optVideos" checked> 納入影片（MOV/MP4，含 Live Photo 配對）</label>
+     <label class="switch"><input type="checkbox" id="optScanPhotosOnStartup"> <span id="lblScanPhotosOnStartup">啟動時自動重掃照片圖庫</span></label>
+     <label class="switch"><input type="checkbox" id="optScanFoldersOnStartup"> <span id="lblScanFoldersOnStartup">啟動時自動重掃資料夾來源</span></label>
+     <div class="src-sub" id="startupScanNote" style="margin-top:-2px">僅重掃已啟用的常駐來源，不會下載或備份。</div>
      <label class="switch"><input type="checkbox" id="optDownload" checked> iCloud 缺圖時自動下載原圖（AppleScript 匯出）</label>
      <label class="switch"><input type="checkbox" id="optDhash" checked> 偵測近似重複（pHash 距離 ≤ 10）</label>
     </div>
